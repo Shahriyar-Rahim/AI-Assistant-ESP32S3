@@ -23,7 +23,6 @@ from app.models.domain import (
     TodoList,
     TodoListMember,
     User,
-    VoiceEmbeddingSample,
     VoiceEnrollment,
     VoiceInteraction,
     VoiceLearningProfile,
@@ -33,6 +32,5 @@ __all__ = [
     "AuditLog", "CalendarEvent", "Conversation", "ConversationMessage", "Device",
     "AutomationEndpoint", "AutomationRule", "DisplayConfiguration", "EndpointHealthCheck", "GameResult", "GameSession", "LearnedResponse", "IntegrationAccount",
     "Notification", "Note", "OAuthState", "ProviderConfig", "Reminder", "User",
-    "Todo", "TodoList", "TodoListMember", "VoiceEmbeddingSample", "VoiceEnrollment", "VoiceInteraction",
-    "VoiceLearningProfile", "OTARelease",
+    "Todo", "TodoList", "TodoListMember", "VoiceEnrollment", "VoiceInteraction", "VoiceLearningProfile", "OTARelease",
 ]

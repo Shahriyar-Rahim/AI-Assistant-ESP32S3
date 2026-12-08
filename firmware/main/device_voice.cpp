@@ -10,7 +10,6 @@
 #include "audio_i2s.h"
 #include "device_display.h"
 #include "device_games.h"
-#include "device_miner.h"
 #include "device_storage.h"
 #include "esp_afe_sr_iface.h"
 #include "esp_afe_sr_models.h"
@@ -57,9 +56,6 @@ enum Command : int {
     CMD_STOP_GAME,
     CMD_RESTART_GAME,
     CMD_START_SUDOKU,
-    CMD_MINER_START,
-    CMD_MINER_STOP,
-    CMD_MINER_STATUS,
     CMD_GAME_INPUT = 100,
     CMD_ROCK = 150,
     CMD_PAPER,
@@ -120,12 +116,6 @@ constexpr Phrase BASE_PHRASES[] = {
     {CMD_SEARCH_KB, "search knowledge"},
     {CMD_SEARCH_KB, "look up"},
     {CMD_SEARCH_KB, "search for"},
-    {CMD_MINER_START, "start bitcoin miner"},
-    {CMD_MINER_START, "start bitcoin mining"},
-    {CMD_MINER_STOP, "stop bitcoin miner"},
-    {CMD_MINER_STOP, "stop bitcoin mining"},
-    {CMD_MINER_STATUS, "bitcoin miner status"},
-    {CMD_MINER_STATUS, "miner status"},
 };
 
 constexpr Phrase GAME_INPUT_PHRASES[] = {
@@ -511,57 +501,6 @@ void handle_command(const esp_mn_results_t* results) {
     case CMD_STOP_GAME:
         DeviceGames::stop(reply);
         break;
-    case CMD_MINER_START: {
-        const esp_err_t result = DeviceMiner::start();
-        if (result == ESP_OK) {
-            std::snprintf(reply.speech, sizeof(reply.speech),
-                          "Bitcoin mining start requested. Say miner status to check the pool connection.");
-            reply.sound = "success";
-        } else {
-            if (result != ESP_ERR_INVALID_STATE)
-                ESP_LOGE(TAG, "Cannot start Bitcoin miner: %s", esp_err_to_name(result));
-            std::snprintf(reply.speech, sizeof(reply.speech),
-                          "The miner is not ready. Configure the pool and payout address on the device dashboard first.");
-            reply.sound = "error";
-        }
-        reply.handled = true;
-        break;
-    }
-    case CMD_MINER_STOP: {
-        const esp_err_t result = DeviceMiner::stop();
-        if (result == ESP_OK) {
-            std::snprintf(reply.speech, sizeof(reply.speech), "Bitcoin mining stopped.");
-            reply.sound = "success";
-        } else {
-            ESP_LOGE(TAG, "Cannot stop Bitcoin miner: %s", esp_err_to_name(result));
-            std::snprintf(reply.speech, sizeof(reply.speech), "The Bitcoin miner is not initialized.");
-            reply.sound = "error";
-        }
-        reply.handled = true;
-        break;
-    }
-    case CMD_MINER_STATUS: {
-        DeviceMiner::handle_control("status");
-        const DeviceMiner::Status status = DeviceMiner::status();
-        if (!status.configured) {
-            std::snprintf(reply.speech, sizeof(reply.speech),
-                          "The Bitcoin miner is not configured. Open the device dashboard to set a pool and payout address.");
-        } else {
-            const char* pool_state = status.authorized ? "authorized" :
-                                     status.connected ? "connected but not authorized" : "disconnected";
-            std::snprintf(reply.speech, sizeof(reply.speech),
-                          "The miner is %s and the pool is %s. Hash rate is %.1f kilohashes per second. "
-                          "%lu shares accepted out of %lu submitted.",
-                          status.running ? "running" : "stopped",
-                          pool_state,
-                          status.hashrate_khs,
-                          static_cast<unsigned long>(status.shares_accepted),
-                          static_cast<unsigned long>(status.shares_submitted));
-        }
-        reply.sound = "success";
-        reply.handled = true;
-        break;
-    }
     case CMD_RESTART_GAME:
         DeviceGames::input("play again", reply);
         break;

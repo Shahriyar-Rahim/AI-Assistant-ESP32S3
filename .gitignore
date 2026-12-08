@@ -23,3 +23,7 @@ backend/voices/
 backend/data/
 data/
 .venv311
+.venv311/
+.venv/
+__pycache__/
+*.pyc

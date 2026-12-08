@@ -16,9 +16,7 @@ def test_migrations_respect_explicit_database_url(tmp_path):
         cwd=backend, env=env, check=True, capture_output=True, text=True,
     )
     with sqlite3.connect(database) as connection:
-        version = connection.execute("select version_num from alembic_version").fetchone()[0]
-        assert version == "0007_voice_embedding_chain"
+        assert connection.execute("select version_num from alembic_version").fetchone()[0] == "0006_todo_lists"
         assert connection.execute(
-            "select count(*) from sqlite_master where type='table' and name in "
-            "('todo_lists', 'todo_list_members', 'voice_embedding_samples')"
-        ).fetchone()[0] == 3
+            "select count(*) from sqlite_master where type='table' and name in ('todo_lists', 'todo_list_members')"
+        ).fetchone()[0] == 2

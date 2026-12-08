@@ -20,8 +20,10 @@ from app.services.biometric.speaker import (
     create_enrollment,
 )
 from app.services.audio.verification import (
+    LAST_DEVICE_WAV,
     cancel_device_recording,
     finish_device_recording,
+    get_cached_device_wav,
     start_device_recording,
 )
 from app.services.stt.whisper_api import validate_wav
@@ -135,13 +137,16 @@ def _save_enrollment(
 def enrollment_status(request: Request, user: User = Depends(require_user)) -> dict[str, object]:
     with request.app.state.db_factory() as db:
         enrollment = db.get(VoiceEnrollment, user.id) or db.scalars(select(VoiceEnrollment)).first()
+        ready_devices = [
+            dev_id for dev_id in list(LAST_DEVICE_WAV.keys()) if get_cached_device_wav(dev_id) is not None
+        ]
         return {
             "enrolled": enrollment is not None,
             "model": enrollment.model_name if enrollment else None,
             "created_at": enrollment.created_at.isoformat() if enrollment else None,
             "threshold": request.app.state.settings.biometric_threshold,
             "anti_spoofing": _anti_spoof_state(request),
-            "cached_devices": [],
+            "cached_devices": ready_devices,
         }
 
 
@@ -170,12 +175,29 @@ async def enroll_voice(
 @router.post("/biometric/enroll-device/{device_id}")
 def enroll_from_device(
     device_id: str,
+    request: Request,
     user: User = Depends(require_admin),
 ) -> dict[str, object]:
-    raise HTTPException(
-        409,
-        f"Live command audio is not cached for '{device_id}'. {user.username}, use explicit device recording or upload a sample.",
-    )
+    audio = get_cached_device_wav(device_id)
+    if audio is None:
+        raise HTTPException(
+            409,
+            f"no recent 3-20s utterance cached for device '{device_id}'; say 'Hey buddy' and speak a 4-6s sentence first",
+        )
+    try:
+        encrypted = create_enrollment(audio)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except BiometricUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+    _save_enrollment(request, user, encrypted, source="device", extra_meta={"device_id": device_id})
+    return {
+        "enrolled": True,
+        "model": MODEL_NAME,
+        "source_device": device_id,
+        "audio_persisted": False,
+        "anti_spoofing": _anti_spoof_state(request),
+    }
 
 
 @router.post("/biometric/record-device/{device_id}/start")

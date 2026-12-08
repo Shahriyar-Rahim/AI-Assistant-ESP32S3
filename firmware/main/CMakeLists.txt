@@ -3,7 +3,6 @@ idf_component_register(
         "main.cpp" 
         "audio_i2s.cpp" 
         "device_network.cpp" 
-        "device_miner.cpp"
         "device_display.cpp"  
         "device_games.cpp" 
         "device_schedule.cpp" 
@@ -29,7 +28,6 @@ idf_component_register(
         esp_driver_sdmmc
         fatfs
         esp_wifi 
-        lwip
         esp_netif 
         nvs_flash 
         esp_event 

@@ -14,7 +14,6 @@
 #include "cJSON.h"
 #include "device_display.h"
 #include "device_games.h"
-#include "device_miner.h"
 #include "device_schedule.h"
 #include "device_storage.h"
 #include "device_voice.h"
@@ -2248,11 +2247,6 @@ o.textContent=await r.text();}
                 current_config = config;
                 xSemaphoreGive(config_mutex);
             }
-            const esp_err_t miner_init_result = DeviceMiner::initialize();
-            if (miner_init_result != ESP_OK)
-            {
-                ESP_LOGE(TAG, "Cannot initialize Bitcoin miner: %s", esp_err_to_name(miner_init_result));
-            }
             wifi_config_t station{};
             std::memcpy(station.sta.ssid, current_config.wifi_ssid.data(), std::strlen(current_config.wifi_ssid.data()));
             std::memcpy(station.sta.password, current_config.wifi_password.data(), std::strlen(current_config.wifi_password.data()));
@@ -2339,7 +2333,6 @@ o.textContent=await r.text();}
             ESP_LOGI(TAG, "System time year: %d", timeinfo.tm_year + 1900);
         }
 
-        bool miner_dashboard_start_attempted = false;
         // Supervisor loop for dynamic WebSocket client creation and AP portal activation
         while (true)
         {
@@ -2360,20 +2353,6 @@ o.textContent=await r.text();}
                     const char *setup_items[] = {ssid_line, password_line, "Open 192.168.4.1"};
                     DeviceDisplay::set_dashboard("notifications", "SETUP MODE", "Wi-Fi lost. Join AP",
                                                  setup_items, 3, 0, 0, 0, 0, 0, nullptr);
-                }
-            }
-
-            if ((bits & CONNECTED_BIT) != 0 && !miner_dashboard_start_attempted)
-            {
-                miner_dashboard_start_attempted = true;
-                const esp_err_t dashboard_result = DeviceMiner::start_dashboard();
-                if (dashboard_result == ESP_OK)
-                {
-                    ESP_LOGI(TAG, "Miner dashboard available at http://<device-ip>:8080/miner");
-                }
-                else
-                {
-                    ESP_LOGE(TAG, "Cannot start miner dashboard: %s", esp_err_to_name(dashboard_result));
                 }
             }
 
