@@ -22,3 +22,4 @@ dashboard/coverage/
 backend/voices/
 backend/data/
 data/
+.venv311
