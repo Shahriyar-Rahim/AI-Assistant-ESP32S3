@@ -231,6 +231,16 @@ class VoiceEnrollment(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
 
 
+class VoiceEmbeddingSample(Base):
+    __tablename__ = "voice_embedding_samples"
+    __table_args__ = (Index("ix_voice_embedding_samples_user_created", "user_id", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    encrypted_embedding: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+
 class VoiceLearningProfile(Base):
     __tablename__ = "voice_learning_profiles"
 

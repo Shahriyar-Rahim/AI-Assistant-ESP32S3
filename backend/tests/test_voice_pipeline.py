@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from app.core.config import Settings
 from app.main import create_app
-from app.models import User, VoiceEnrollment
+from app.models import User, VoiceEmbeddingSample, VoiceEnrollment
 from app.services.audio.verification import VerificationResult
 from app.services.assistant import orchestrator
 
@@ -173,7 +173,7 @@ def test_owner_filter_compares_only_primary_admin_embedding(tmp_path: Path, monk
     assert compared == ["owner-embedding", "owner-embedding"]
 
 
-def test_high_confidence_long_utterance_updates_encrypted_owner_embedding(tmp_path: Path, monkeypatch) -> None:
+def test_high_confidence_long_utterance_appends_encrypted_embedding_sample(tmp_path: Path, monkeypatch) -> None:
     application = create_app(_settings(tmp_path))
     with TestClient(application):
         with application.state.db_factory() as db:
@@ -193,12 +193,47 @@ def test_high_confidence_long_utterance_updates_encrypted_owner_embedding(tmp_pa
             if len(audio) > 0 and existing == "initial-embedding" else None,
         )
         pcm = struct.pack("<48000h", *([1000] * 48_000))
-        assert orchestrator._adapt_owner_voice(application, owner_id, pcm)
+        assert orchestrator._append_owner_voice_sample(application, owner_id, pcm)
 
         with application.state.db_factory() as db:
             enrollment = db.get(VoiceEnrollment, owner_id)
             assert enrollment is not None
-            assert enrollment.encrypted_embedding == "updated-embedding"
+            assert enrollment.encrypted_embedding == "initial-embedding"
+            sample = db.query(VoiceEmbeddingSample).filter_by(user_id=owner_id).one()
+            assert sample.encrypted_embedding == "updated-embedding"
+
+
+def test_unenrolled_voice_chain_tracks_similar_speaker_without_enrolling(tmp_path: Path, monkeypatch) -> None:
+    from app.services.audio import verification
+
+    application = create_app(_settings(tmp_path))
+    with TestClient(application):
+        with application.state.db_factory() as db:
+            owner_id = db.query(User).filter(User.username == "admin").one().id
+        monkeypatch.setattr(orchestrator, "create_embedding_sample", lambda _audio: "sample-1")
+        monkeypatch.setattr(orchestrator, "compare_voice", lambda *_args: 0.91)
+        pcm = struct.pack("<48000h", *([1000] * 48_000))
+
+        assert orchestrator._append_owner_voice_sample(application, owner_id, pcm)
+        assert orchestrator._append_owner_voice_sample(application, owner_id, pcm)
+        with application.state.db_factory() as db:
+            assert db.get(VoiceEnrollment, owner_id) is None
+            assert db.query(VoiceEmbeddingSample).filter_by(user_id=owner_id).count() == 2
+
+        monkeypatch.setattr(verification, "compare_voice", lambda *_args: 0.91)
+        tracked = verification.verify_command_audio(
+            application.state.db_factory,
+            device_id="device",
+            pcm=pcm,
+            threshold=0.75,
+            replay_guard=verification.ReplayGuard(),
+            anti_spoof_model_path="",
+            anti_spoof_threshold=0.8,
+            require_enrollment=False,
+            owner_user_id=owner_id,
+        )
+        assert tracked.accepted and tracked.reason == "tracked_voice"
+        assert tracked.user_id == owner_id
 
 
 def test_legacy_verification_helper_still_supports_enrollment_modes(tmp_path: Path, monkeypatch) -> None:
@@ -332,7 +367,7 @@ def test_unrecognized_game_speech_prompts_retry_without_ending_game(tmp_path: Pa
                    for m in websocket.messages)
 
 
-def test_private_memory_voice_command_no_longer_requires_speaker_verification(tmp_path: Path, monkeypatch) -> None:
+def test_unenrolled_voice_chain_cannot_access_private_memory(tmp_path: Path, monkeypatch) -> None:
     from cryptography.fernet import Fernet
     from app.models import LearnedResponse
 
@@ -356,18 +391,22 @@ def test_private_memory_voice_command_no_longer_requires_speaker_verification(tm
     monkeypatch.setattr(orchestrator, "_speak", speak)
     monkeypatch.setattr(orchestrator.private_memory, "semantic_recall", semantic)
     with TestClient(application):
-        _allow_owner_voice(monkeypatch)
-        with application.state.db_factory() as db:
-            user_id = db.query(User).filter(User.username == "admin").one().id
+        monkeypatch.setattr(
+            orchestrator,
+            "verify_command_audio",
+            lambda _factory, **kwargs: VerificationResult(
+                True, "enrollment_not_required", None, kwargs["owner_user_id"],
+            ),
+        )
         websocket = RecordingWebSocket()
         asyncio.run(orchestrator.process_command_audio(application, websocket, "dev", bytes(32000)))
-        assert "saved" in spoken[-1]
+        assert "enroll and verify" in spoken[-1]
         with application.state.db_factory() as db:
-            assert db.query(LearnedResponse).filter_by(kind="private_fact").count() == 1
+            assert db.query(LearnedResponse).filter_by(kind="private_fact").count() == 0
         transcript = "What is my favorite fruit?"
         asyncio.run(orchestrator.process_command_audio(application, websocket, "dev", bytes(32000)))
-        assert spoken[-1] == "semantic result"
-        assert semantic_calls == [(user_id, transcript)]
+        assert "enroll and verify" in spoken[-1]
+        assert semantic_calls == []
 
 
 def test_cloud_failure_uses_configured_local_ollama(tmp_path: Path, monkeypatch) -> None:

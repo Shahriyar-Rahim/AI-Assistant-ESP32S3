@@ -81,8 +81,8 @@ def _audio_array(audio: bytes, min_seconds: float = 3.0, min_rms: float = 0.005)
     return normalized, 16_000
 
 
-def create_enrollment(audio: bytes) -> str:
-    waveform, sample_rate = _audio_array(audio, min_seconds=3.0, min_rms=0.005)
+def _extract_embedding(audio: bytes, *, min_seconds: float = 3.0, min_rms: float = 0.005):
+    waveform, sample_rate = _audio_array(audio, min_seconds=min_seconds, min_rms=min_rms)
     import numpy as np
     try:
         from resemblyzer import preprocess_wav
@@ -94,64 +94,56 @@ def create_enrollment(audio: bytes) -> str:
         raise BiometricUnavailable("voice embedding model could not process the sample") from exc
     if embedding.ndim != 1 or embedding.size < 10 or not np.isfinite(embedding).all():
         raise BiometricUnavailable("voice embedding model returned invalid data")
+    norm = float(np.linalg.norm(embedding))
+    if norm == 0:
+        raise BiometricUnavailable("voice embedding model returned a zero vector")
+    return (embedding / norm).astype("<f4")
+
+
+def create_enrollment(audio: bytes) -> str:
+    embedding = _extract_embedding(audio)
+    return _fernet().encrypt(embedding.tobytes()).decode()
+
+
+def create_embedding_sample(audio: bytes) -> str:
+    """Create one encrypted speaker embedding; the source audio is not retained."""
+    embedding = _extract_embedding(audio)
     return _fernet().encrypt(embedding.tobytes()).decode()
 
 
 def adapt_enrollment(audio: bytes, encrypted_embedding: str) -> str | None:
-    """Gently adapt an enrollment using a long, high-confidence owner utterance."""
+    """Return a matching encrypted sample for an append-only voice history."""
     from cryptography.fernet import InvalidToken
 
-    waveform, sample_rate = _audio_array(audio, min_seconds=3.0, min_rms=0.005)
     import numpy as np
     try:
-        from resemblyzer import preprocess_wav
-        processed = preprocess_wav(waveform, source_sr=sample_rate)
-        sample = np.asarray(_encoder().embed_utterance(processed), dtype=np.float32)
+        sample = _extract_embedding(audio)
         reference_bytes = _fernet().decrypt(encrypted_embedding.encode())
     except InvalidToken as exc:
         raise BiometricUnavailable("stored voice embedding could not be decrypted") from exc
-    except BiometricUnavailable:
-        raise
-    except (ValueError, RuntimeError, OSError) as exc:
-        raise BiometricUnavailable("voice embedding model could not process the sample") from exc
 
     reference = np.frombuffer(reference_bytes, dtype="<f4").astype(np.float32)
     if (sample.ndim != 1 or sample.shape != reference.shape or sample.size < 10
             or not np.isfinite(sample).all() or not np.isfinite(reference).all()):
         raise BiometricUnavailable("voice embedding dimensions are invalid")
-    sample_norm = float(np.linalg.norm(sample))
     reference_norm = float(np.linalg.norm(reference))
-    if sample_norm == 0 or reference_norm == 0:
+    if reference_norm == 0:
         return None
-    sample /= sample_norm
     reference /= reference_norm
     similarity = float(np.dot(sample, reference))
     if similarity < 0.88:
         return None
 
-    updated = (reference * 0.98) + (sample * 0.02)
-    updated_norm = float(np.linalg.norm(updated))
-    if updated_norm == 0:
-        return None
-    updated /= updated_norm
-    return _fernet().encrypt(updated.astype("<f4").tobytes()).decode()
+    return _fernet().encrypt(sample.astype("<f4").tobytes()).decode()
 
 
 def compare_voice(audio: bytes, encrypted_embedding: str) -> float:
     from cryptography.fernet import InvalidToken
 
     # Allow shorter (0.6s+) and quieter (min_rms=0.0015, ~RMS 50 on int16) live ESP32 utterances
-    waveform, sample_rate = _audio_array(audio, min_seconds=0.6, min_rms=0.0015)
     import numpy as np
     try:
-        from resemblyzer import preprocess_wav
-        processed = preprocess_wav(waveform, source_sr=sample_rate)
-        if processed.size < 1600:
-            processed = waveform
-        actual = np.asarray(
-            _encoder().embed_utterance(processed),
-            dtype=np.float32,
-        )
+        actual = _extract_embedding(audio, min_seconds=0.6, min_rms=0.0015)
         reference_bytes = _fernet().decrypt(encrypted_embedding.encode())
     except InvalidToken as exc:
         raise BiometricUnavailable("stored voice embedding could not be decrypted") from exc

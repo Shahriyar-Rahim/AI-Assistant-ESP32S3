@@ -10,19 +10,17 @@ from dataclasses import dataclass
 
 from sqlalchemy import select
 
-from app.models import User, VoiceEnrollment
+from app.models import User, VoiceEmbeddingSample, VoiceEnrollment
 from app.services.biometric.anti_spoof import AntiSpoofUnavailable, bona_fide_score, trim_silence
 from app.services.biometric.speaker import BiometricUnavailable, compare_voice
 
 logger = logging.getLogger(__name__)
 
-# Stores the most recent >= 3.0s WAV capture per device_id for enrollment
-LAST_DEVICE_WAV: dict[str, tuple[float, bytes]] = {}
-_CAPTURE_TTL_SECONDS = 600
-
 # Active manual enrollment recordings: device_id -> (started_at_monotonic, bytearray_of_pcm16)
 ACTIVE_RECORDINGS: dict[str, tuple[float, bytearray]] = {}
 _MAX_RECORDING_BYTES = 16_000 * 2 * 20  # 20 seconds max at 16 kHz mono 16-bit
+_VOICE_CHAIN_LIMIT = 32
+_VOICE_CHAIN_THRESHOLD = 0.88
 
 
 @dataclass(frozen=True)
@@ -64,24 +62,6 @@ def _quality(pcm: bytes) -> tuple[float, float]:
     rms = math.sqrt(sum(value * value for value in values) / len(values))
     clipped_ratio = sum(abs(value) >= 32760 for value in values) / len(values)
     return rms, clipped_ratio
-
-
-def _cache_device_sample(device_id: str, pcm: bytes, duration: float) -> None:
-    if 3.0 <= duration <= 20.0:
-        trimmed = trim_silence(pcm, min_active_ms=1000)
-        LAST_DEVICE_WAV[device_id] = (time.monotonic(), _pcm_to_wav(trimmed))
-        logger.warning("Cached %.2fs live audio sample for device '%s' enrollment", duration, device_id)
-
-
-def get_cached_device_wav(device_id: str) -> bytes | None:
-    entry = LAST_DEVICE_WAV.get(device_id)
-    if entry is None:
-        return None
-    captured_at, wav_bytes = entry
-    if time.monotonic() - captured_at > _CAPTURE_TTL_SECONDS:
-        LAST_DEVICE_WAV.pop(device_id, None)
-        return None
-    return wav_bytes
 
 
 def start_device_recording(device_id: str) -> None:
@@ -143,25 +123,6 @@ def verify_command_audio(
     owner_user_id: str | None = None,
 ) -> VerificationResult:
     duration = len(pcm) / (16_000 * 2)
-    if not require_enrollment and owner_user_id is None:
-        with db_factory() as db:
-            enrolled = db.execute(select(VoiceEnrollment.user_id).limit(1)).first() is not None
-            primary = None if enrolled else db.execute(
-                select(User.id).where(User.active.is_(True)).order_by(User.created_at).limit(1)
-            ).scalar_one_or_none()
-        if not enrolled:
-            if not 0.5 <= duration <= 20:
-                logger.warning("Biometric rejected (unenrolled mode): duration=%.2fs", duration)
-                return VerificationResult(False, "duration_out_of_range")
-            rms, clipped_ratio = _quality(pcm)
-            if rms < 50 or rms > 24_000 or clipped_ratio > 0.05:
-                logger.warning("Biometric rejected (unenrolled mode): rms=%.1f clipped=%.3f", rms, clipped_ratio)
-                return VerificationResult(False, "audio_quality_rejected")
-            if primary is None:
-                return VerificationResult(False, "no_user_account")
-            _cache_device_sample(device_id, pcm, duration)
-            return VerificationResult(True, "enrollment_not_required", None, primary)
-
     if not 0.2 <= duration <= 20:
         logger.warning("Biometric rejected: duration_out_of_range (%.2fs)", duration)
         return VerificationResult(False, "duration_out_of_range")
@@ -175,7 +136,49 @@ def verify_command_audio(
         logger.warning("Biometric rejected: replayed_audio")
         return VerificationResult(False, "replayed_audio")
 
-    _cache_device_sample(device_id, pcm, duration)
+    if not require_enrollment:
+        with db_factory() as db:
+            owner_id = owner_user_id
+            enrollments_exist = False
+            if owner_id is None:
+                enrollments_exist = db.execute(select(VoiceEnrollment.user_id).limit(1)).first() is not None
+                if not enrollments_exist:
+                    owner_id = db.execute(
+                        select(User.id).where(User.active.is_(True)).order_by(User.created_at).limit(1)
+                    ).scalar_one_or_none()
+            enrollment = db.get(VoiceEnrollment, owner_id) if owner_id is not None else None
+            samples = db.execute(
+                select(VoiceEmbeddingSample.encrypted_embedding)
+                .where(VoiceEmbeddingSample.user_id == owner_id)
+                .order_by(VoiceEmbeddingSample.created_at.desc())
+                .limit(_VOICE_CHAIN_LIMIT)
+            ).scalars().all() if owner_id is not None else []
+        if enrollment is None and owner_id is not None:
+            if duration >= 3.0 and samples:
+                speech_pcm = trim_silence(pcm, min_active_ms=500)
+                wav_bytes = _pcm_to_wav(speech_pcm)
+                try:
+                    best_score = max(compare_voice(wav_bytes, sample) for sample in samples)
+                except BiometricUnavailable as exc:
+                    logger.warning("Voice tracking unavailable: %s", exc)
+                    return VerificationResult(False, "biometric_service_unavailable")
+                except ValueError as exc:
+                    logger.warning("Voice tracking rejected audio: %s", exc)
+                    return VerificationResult(False, "audio_quality_rejected")
+                if best_score >= _VOICE_CHAIN_THRESHOLD:
+                    return VerificationResult(True, "tracked_voice", best_score, owner_id)
+            return VerificationResult(True, "enrollment_not_required", None, owner_id)
+        if enrollment is None and not enrollments_exist:
+            return VerificationResult(False, "no_user_account")
+
+    with db_factory() as db:
+        query = select(VoiceEnrollment)
+        if owner_user_id is not None:
+            query = query.where(VoiceEnrollment.user_id == owner_user_id)
+        enrollments = db.execute(query).scalars().all()
+        candidates = [(row.user_id, row.encrypted_embedding) for row in enrollments]
+    if require_enrollment and not candidates:
+        return VerificationResult(False, "no_voice_enrollment")
 
     liveness_score: float | None = None
     if require_enrollment:
@@ -193,12 +196,6 @@ def verify_command_audio(
             )
             return VerificationResult(False, "presentation_attack_suspected", liveness_score)
 
-    with db_factory() as db:
-        query = select(VoiceEnrollment)
-        if owner_user_id is not None:
-            query = query.where(VoiceEnrollment.user_id == owner_user_id)
-        enrollments = db.execute(query).scalars().all()
-        candidates = [(row.user_id, row.encrypted_embedding) for row in enrollments]
     if not candidates:
         logger.warning("Biometric rejected: no_voice_enrollment")
         return VerificationResult(False, "no_voice_enrollment")

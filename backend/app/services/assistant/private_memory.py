@@ -52,6 +52,10 @@ def _is_question(transcript: str) -> bool:
                 and not re.search(r"\b(?:notes?|notifications?|alerts?)\b", transcript, re.IGNORECASE))
 
 
+def is_private_memory_request(transcript: str) -> bool:
+    return bool(_TEACH.match(transcript) or _FORGET.match(transcript) or _is_question(transcript))
+
+
 def _facts(db_factory, settings, user_id: str) -> list[tuple[str, str]]:
     cipher = _cipher(settings)
     with db_factory() as db:
@@ -73,8 +77,7 @@ def route(
     *,
     verified: bool | None = None,
 ) -> str | None:
-    """Route private-memory commands; `verified` is retained but no longer gates device speech."""
-    del verified
+    """Route explicit private-memory requests only for a verified enrolled speaker."""
     if re.match(r"^\s*(?:(?:please|can you|could you|would you|i want you to|i'd like you to)\s+)?"
                 r"(?:remember|learn|save|store|memorize)\s+(?:my face|to\b)", transcript, re.IGNORECASE):
         return None
@@ -83,6 +86,8 @@ def route(
     question = _is_question(transcript)
     if not teach and not forget and not question:
         return None
+    if verified is not True:
+        return "Please enroll and verify your voice in the authenticated dashboard before using private memory."
     try:
         if teach:
             fact = teach.group(1).strip().rstrip(".!?").strip()
@@ -145,9 +150,10 @@ async def semantic_recall(
     *,
     verified: bool | None = None,
 ) -> str | None:
-    """Resolve a user's question against local facts; legacy `verified` is not an access gate."""
-    del verified
+    """Resolve personal facts only for a verified enrolled speaker."""
     model = getattr(settings, "private_memory_model", "")
+    if verified is not True:
+        return None
     if not _is_question(transcript):
         return None
     if not model:

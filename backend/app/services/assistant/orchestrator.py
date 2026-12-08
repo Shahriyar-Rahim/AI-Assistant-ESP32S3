@@ -24,6 +24,7 @@ from app.models import (
     Reminder,
     Todo,
     User,
+    VoiceEmbeddingSample,
     VoiceEnrollment,
 )
 from app.services.ai.providers import PROVIDERS, ProviderRequestError, ProviderUnavailable
@@ -47,7 +48,12 @@ from app.services.assistant.personalization import (
 )
 from app.services.assistant import private_memory
 from app.services.audio.verification import ReplayGuard, verify_command_audio
-from app.services.biometric.speaker import BiometricUnavailable, adapt_enrollment
+from app.services.biometric.speaker import (
+    BiometricUnavailable,
+    adapt_enrollment,
+    compare_voice,
+    create_embedding_sample,
+)
 from app.services.stt.local_whisper import LocalSpeechUnavailable, transcribe_pcm
 from app.services.stt.whisper_api import SpeechServiceError, transcribe_wav
 from app.services.tts.gemini import synthesize_gemini_pcm
@@ -645,7 +651,7 @@ async def process_command_audio(application, websocket, device_id: str, pcm: byt
         replay_guard=replay_guard,
         anti_spoof_model_path=settings.anti_spoof_model_path,
         anti_spoof_threshold=settings.anti_spoof_threshold,
-        require_enrollment=False,
+        require_enrollment=settings.biometric_mode == "enforce",
         owner_user_id=user_id,
     )
     if not verification.accepted:
@@ -736,33 +742,32 @@ async def process_command_audio(application, websocket, device_id: str, pcm: byt
         "transcript_characters": len(transcript),
         "user_id": user_id,
     })
-    if (
-        verification.confidence is not None
+    if len(pcm) >= 3 * 16_000 * 2 and verification.reason in {
+        "verified", "tracked_voice", "enrollment_not_required",
+    } and (
+        verification.reason == "enrollment_not_required"
+        or verification.confidence is not None
         and verification.confidence >= min(0.99, settings.biometric_threshold + 0.12)
-        and len(pcm) >= 3 * 16_000 * 2
-        and application.state.voice_profile_adapted_dates.get(user_id)
-        != datetime.now(timezone.utc).date().isoformat()
     ):
         try:
-            adapted = await asyncio.to_thread(_adapt_owner_voice, application, user_id, pcm)
+            adapted = await asyncio.to_thread(_append_owner_voice_sample, application, user_id, pcm)
         except BiometricUnavailable as exc:
-            logger.warning("Owner voice profile adaptation was skipped: %s", exc)
+            logger.warning("Owner voice sample was not added to the embedding chain: %s", exc)
         else:
             if adapted:
-                application.state.voice_profile_adapted_dates[user_id] = (
-                    datetime.now(timezone.utc).date().isoformat()
-                )
-                logger.info("Adapted owner voice profile from a high-confidence command for %s", user_id)
+                logger.info("Added encrypted voice embedding to the conversation chain for %s", user_id)
     await _send_json(websocket, device_id, "audio.transcription", {
         "text": transcript,
         "language": stt_metadata["language"],
     })
+    verified_owner = verification.reason == "verified" and verification.user_id == user_id
     reply = await asyncio.to_thread(
         private_memory.route, application.state.db_factory, settings, user_id, transcript,
+        verified=verified_owner,
     )
-    if reply == "I couldn't find that in your private facts.":
+    if reply == "I couldn't find that in your private facts." and verified_owner:
         semantic = await private_memory.semantic_recall(
-            application.state.db_factory, settings, user_id, transcript,
+            application.state.db_factory, settings, user_id, transcript, verified=verified_owner,
         )
         if semantic is not None:
             reply = semantic
@@ -775,25 +780,43 @@ async def process_command_audio(application, websocket, device_id: str, pcm: byt
     go_home_after_reply(application, websocket, device_id)
 
 
-def _adapt_owner_voice(application, user_id: str, pcm: bytes) -> bool:
+def _append_owner_voice_sample(application, user_id: str, pcm: bytes) -> bool:
+    from sqlalchemy import delete
+
+    sample_audio = _wav(pcm)
     with application.state.db_factory() as db:
         enrollment = db.get(VoiceEnrollment, user_id)
-        if enrollment is None:
-            return False
-        existing_embedding = enrollment.encrypted_embedding
+        existing_embedding = enrollment.encrypted_embedding if enrollment is not None else None
+        chain = db.execute(
+            select(VoiceEmbeddingSample)
+            .where(VoiceEmbeddingSample.user_id == user_id)
+            .order_by(VoiceEmbeddingSample.created_at.desc())
+            .limit(32)
+        ).scalars().all()
     try:
-        updated_embedding = adapt_enrollment(_wav(pcm), existing_embedding)
+        if existing_embedding is not None:
+            sample = adapt_enrollment(sample_audio, existing_embedding)
+            if sample is None:
+                return False
+        else:
+            if chain and max(compare_voice(sample_audio, item.encrypted_embedding) for item in chain) < 0.88:
+                return False
+            sample = create_embedding_sample(sample_audio)
     except ValueError as exc:
-        logger.info("Owner voice sample was not suitable for adaptation: %s", exc)
-        return False
-    if updated_embedding is None:
+        logger.info("Owner voice sample was not suitable for the embedding chain: %s", exc)
         return False
     with application.state.db_factory() as db:
-        enrollment = db.get(VoiceEnrollment, user_id)
-        if enrollment is None or enrollment.encrypted_embedding != existing_embedding:
-            return False
-        enrollment.encrypted_embedding = updated_embedding
+        db.add(VoiceEmbeddingSample(user_id=user_id, encrypted_embedding=sample))
         db.commit()
+        excess = db.execute(
+            select(VoiceEmbeddingSample.id)
+            .where(VoiceEmbeddingSample.user_id == user_id)
+            .order_by(VoiceEmbeddingSample.created_at.desc())
+            .offset(32)
+        ).scalars().all()
+        if excess:
+            db.execute(delete(VoiceEmbeddingSample).where(VoiceEmbeddingSample.id.in_(excess)))
+            db.commit()
         return True
 
 
