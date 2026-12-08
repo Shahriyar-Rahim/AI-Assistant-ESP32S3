@@ -44,6 +44,13 @@ constexpr ledc_timer_t PWM_TIMER = LEDC_TIMER_0;
 constexpr ledc_channel_t PWM_CHANNEL = LEDC_CHANNEL_0;
 }
 
+namespace Storage {
+constexpr spi_host_device_t SPI_HOST = SPI2_HOST;
+constexpr gpio_num_t CS = GPIO_NUM_7;
+constexpr gpio_num_t MISO = GPIO_NUM_6;
+constexpr uint32_t SPI_FREQUENCY_HZ = 4'000'000;
+}
+
 namespace Audio {
 constexpr uint32_t SAMPLE_RATE = 16000;
 constexpr uint8_t BITS_PER_SAMPLE = 16;

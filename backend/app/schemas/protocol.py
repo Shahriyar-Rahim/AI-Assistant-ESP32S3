@@ -33,6 +33,8 @@ ControlType = Literal[
     "game.event",
     "device.setup",
     "schedule.sync",
+    "memory.sync",
+    "memory.request",
     "schedule.fired",
     "game.history",
     "weather.alert",

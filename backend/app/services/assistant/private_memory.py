@@ -20,15 +20,21 @@ from app.services.local_brain import _SECRET, _VOLATILE, tokenize
 logger = logging.getLogger(__name__)
 _TEACH = re.compile(
     r"^\s*(?:(?:please|can you|could you|would you|i want you to|i'd like you to)\s+)?"
-    r"(?:remember|learn|save|keep in mind|don't forget)"
+    r"(?:remember|learn|save|store|memorize|keep in mind|don't forget)"
     r"(?:\s+(?:this|the fact))?(?:\s+that)?\s+(.+?)\s*[.!?]*\s*$", re.IGNORECASE,
 )
 _QUESTION = re.compile(
-    r"^\s*(?:please\s+)?(?:what|who|where|when|which|tell me|do you (?:know|remember))\b",
+    r"^\s*(?:please\s+)?(?:"
+    r"(?:what|who|where|when|which|whose|how)\b|tell me\b|"
+    r"do you (?:know|remember|recall)\b|"
+    r"(?:can|could) you (?:tell|remind|remember|recall)\b|"
+    r"(?:did|have) i (?:tell|told|say|said|mention|mentioned)\b|"
+    r"what did i (?:tell|say|mention)\b|remind me\b|what about\b"
+    r")",
     re.IGNORECASE,
 )
 _FORGET = re.compile(r"^\s*(?:please\s+)?forget\s+(?:that\s+)?(.+?)\s*[.!?]*\s*$", re.IGNORECASE)
-_PERSONAL = re.compile(r"\b(?:my|mine|me|i|our|us)\b", re.IGNORECASE)
+_PERSONAL = re.compile(r"\b(?:my|mine|me|i|our|us|her|his|their)\b", re.IGNORECASE)
 _FILLER = {"remember", "know", "learn", "save", "keep", "mind", "forget", "told", "about", "name",
            "where", "when"}
 
@@ -39,8 +45,10 @@ def _terms(text: str) -> set[str]:
 
 
 def _is_question(transcript: str) -> bool:
+    volatile_text = re.sub(r"\bremind\b", "", transcript, flags=re.IGNORECASE)
     return bool(_QUESTION.match(transcript) and _PERSONAL.search(transcript)
-                and not _VOLATILE.search(transcript)
+                and not _VOLATILE.search(volatile_text)
+                and not re.search(r"\bremind me to\b", transcript, re.IGNORECASE)
                 and not re.search(r"\b(?:notes?|notifications?|alerts?)\b", transcript, re.IGNORECASE))
 
 
@@ -57,17 +65,24 @@ def _facts(db_factory, settings, user_id: str) -> list[tuple[str, str]]:
             raise PersonalizationUnavailable("Private memory could not be decrypted with the configured key") from exc
 
 
-def route(db_factory, settings, user_id: str, transcript: str, *, verified: bool) -> str | None:
+def route(
+    db_factory,
+    settings,
+    user_id: str,
+    transcript: str,
+    *,
+    verified: bool | None = None,
+) -> str | None:
+    """Route private-memory commands; `verified` is retained but no longer gates device speech."""
+    del verified
     if re.match(r"^\s*(?:(?:please|can you|could you|would you|i want you to|i'd like you to)\s+)?"
-                r"remember\s+(?:my face|to\b)", transcript, re.IGNORECASE):
+                r"(?:remember|learn|save|store|memorize)\s+(?:my face|to\b)", transcript, re.IGNORECASE):
         return None
     teach = _TEACH.match(transcript)
     forget = _FORGET.match(transcript)
     question = _is_question(transcript)
     if not teach and not forget and not question:
         return None
-    if not verified:
-        return "Please enroll and verify your voice before using private memory."
     try:
         if teach:
             fact = teach.group(1).strip().rstrip(".!?").strip()
@@ -122,13 +137,19 @@ def route(db_factory, settings, user_id: str, transcript: str, *, verified: bool
         return f"Private memory is unavailable: {exc}."
 
 
-async def semantic_recall(db_factory, settings, user_id: str, transcript: str, *, verified: bool) -> str | None:
-    """Resolve a verified user's question against local facts without accepting generated facts."""
+async def semantic_recall(
+    db_factory,
+    settings,
+    user_id: str,
+    transcript: str,
+    *,
+    verified: bool | None = None,
+) -> str | None:
+    """Resolve a user's question against local facts; legacy `verified` is not an access gate."""
+    del verified
     model = getattr(settings, "private_memory_model", "")
     if not _is_question(transcript):
         return None
-    if not verified:
-        return "Please enroll and verify your voice before using private memory."
     if not model:
         if getattr(settings, "mem0_enabled", False):
             return "Mem0 is enabled but no private memory model is configured."

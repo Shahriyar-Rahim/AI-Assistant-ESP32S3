@@ -456,7 +456,10 @@ def test_personalization_is_encrypted_opt_in_and_deletable(tmp_path) -> None:
             settings.auth_signing_secret,
             settings.access_token_minutes * 60,
         )}
-        assert client.get("/api/v1/assistant/personalization", headers=headers).json()["enabled"] is False
+        initial_status = client.get("/api/v1/assistant/personalization", headers=headers).json()
+        assert initial_status["enabled"] is False
+        assert isinstance(initial_status["mem0_enabled"], bool)
+        assert isinstance(initial_status["mem0_configured"], bool)
         assert client.put(
             "/api/v1/assistant/personalization",
             headers=headers,

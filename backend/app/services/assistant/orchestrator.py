@@ -43,14 +43,11 @@ from app.services.assistant.device_games import route_device_game
 from app.services.assistant.setup_commands import route_setup_command
 from app.services.vision import commands as vision_commands
 from app.services.assistant.personalization import (
-    PersonalizationUnavailable,
     learned_instructions,
-    record_interaction,
 )
 from app.services.assistant import private_memory
 from app.services.audio.verification import ReplayGuard, verify_command_audio
-from app.services.biometric.anti_spoof import AntiSpoofUnavailable
-from app.services.biometric.speaker import BiometricUnavailable
+from app.services.biometric.speaker import BiometricUnavailable, adapt_enrollment
 from app.services.stt.local_whisper import LocalSpeechUnavailable, transcribe_pcm
 from app.services.stt.whisper_api import SpeechServiceError, transcribe_wav
 from app.services.tts.gemini import synthesize_gemini_pcm
@@ -617,49 +614,70 @@ async def speak_online_greeting(application, websocket, device_id: str) -> None:
     await run_boot_briefing(application, websocket, device_id)
 
 
+def _voice_command_user_id(application) -> str | None:
+    with application.state.db_factory() as db:
+        return db.execute(
+            select(User.id)
+            .where(User.active.is_(True), User.role == "admin")
+            .order_by(User.created_at)
+            .limit(1)
+        ).scalar_one_or_none()
+
+
 async def process_command_audio(application, websocket, device_id: str, pcm: bytes) -> None:
     if len(pcm) > MAX_COMMAND_BYTES:
         await _send_json(websocket, device_id, "device.error", {"code": "command_audio_too_large"})
         return
     settings = application.state.settings
-    guard = _REPLAY_GUARDS.setdefault(device_id, ReplayGuard())
+    user_id = await asyncio.to_thread(_voice_command_user_id, application)
+    if user_id is None:
+        await _send_json(websocket, device_id, "device.error", {"code": "no_active_voice_account"})
+        await _speak(application, websocket, device_id, "No active account is available for voice commands.")
+        return
     await _send_json(websocket, device_id, "animation.state", {"state": "thinking"})
-    await _send_json(websocket, device_id, "assistant.response", {"state": "verifying"})
+    replay_guard = _REPLAY_GUARDS.setdefault(device_id, ReplayGuard())
     verification = await asyncio.to_thread(
         verify_command_audio,
         application.state.db_factory,
         device_id=device_id,
         pcm=pcm,
         threshold=settings.biometric_threshold,
-        replay_guard=guard,
+        replay_guard=replay_guard,
         anti_spoof_model_path=settings.anti_spoof_model_path,
         anti_spoof_threshold=settings.anti_spoof_threshold,
-        require_enrollment=settings.biometric_mode == "enforce",
+        require_enrollment=False,
+        owner_user_id=user_id,
     )
-    if not verification.accepted or not verification.user_id:
-        _audit(application, device_id, "voice.verification", "rejected", {
-            "reason": verification.reason,
-            "confidence": verification.confidence,
-        })
+    if not verification.accepted:
+        _audit(application, device_id, "voice.owner_filter", "rejected", {"reason": verification.reason})
         await _send_json(websocket, device_id, "biometric.result", {
             "accepted": False,
             "reason": verification.reason,
-            "confidence": verification.confidence,
         })
-        if verification.reason == "duration_out_of_range":
-            response = "I didn't catch enough speech. Please say your question clearly after I finish speaking."
-        elif verification.reason == "audio_quality_rejected":
-            response = "I couldn't hear that clearly. Please move closer to the microphone and try again."
-        elif verification.reason in {"no_voice_enrollment", "speaker_not_verified", "presentation_attack_suspected"}:
-            response = "I couldn't verify your voice. Please enroll your voice in the dashboard, then try again."
+        if verification.reason == "no_voice_enrollment":
+            notices = application.state.voice_enrollment_notices
+            if not notices.get(device_id):
+                notices[device_id] = True
+                await _speak(
+                    application,
+                    websocket,
+                    device_id,
+                    "Owner voice setup is needed. Open the dashboard Voice and Security page and record your voice.",
+                )
+        elif verification.reason == "biometric_service_unavailable":
+            notices = application.state.voice_enrollment_notices
+            if not notices.get(device_id):
+                notices[device_id] = True
+                await _speak(
+                    application,
+                    websocket,
+                    device_id,
+                    "The owner voice filter is unavailable. Check the backend voice dependencies and restart it.",
+                )
         else:
-            response = "I couldn't process that voice command. Please try again."
-        await _speak(application, websocket, device_id, response)
+            await _send_json(websocket, device_id, "animation.state", {"state": "listening"})
         return
-    await _send_json(websocket, device_id, "biometric.result", {
-        "accepted": True,
-        "confidence": verification.confidence,
-    })
+    application.state.voice_enrollment_notices.pop(device_id, None)
     try:
         transcript, stt_metadata = await _transcribe(application, pcm)
     except ValueError as exc:
@@ -695,11 +713,11 @@ async def process_command_audio(application, websocket, device_id: str, pcm: byt
     pending_alarm = application.state.pending_alarms.get(device_id)
     pending_event = application.state.pending_calendar_events.get(device_id)
     pending_confirmation = (
-        (pending_list is not None and pending_list[0] == verification.user_id and pending_list[-1] > time.monotonic())
-        or (pending_note is not None and pending_note[0] == verification.user_id and pending_note[-1] > time.monotonic())
-        or (pending_reminder is not None and pending_reminder[0] == verification.user_id and pending_reminder[-1] > time.monotonic())
-        or (pending_alarm is not None and pending_alarm[0] == verification.user_id and pending_alarm[-1] > time.monotonic())
-        or (pending_event is not None and pending_event[0] == verification.user_id and pending_event[-1] > time.monotonic())
+        (pending_list is not None and pending_list[0] == user_id and pending_list[-1] > time.monotonic())
+        or (pending_note is not None and pending_note[0] == user_id and pending_note[-1] > time.monotonic())
+        or (pending_reminder is not None and pending_reminder[0] == user_id and pending_reminder[-1] > time.monotonic())
+        or (pending_alarm is not None and pending_alarm[0] == user_id and pending_alarm[-1] > time.monotonic())
+        or (pending_event is not None and pending_event[0] == user_id and pending_event[-1] > time.monotonic())
     ) and bool(re.fullmatch(r"(?:no|ok|okay)[.!?]?", transcript.strip(), re.IGNORECASE))
     if not transcript or (_is_noise_transcript(transcript) and not letter_guess and not pending_confirmation):
         await _send_json(websocket, device_id, "device.error", {"code": "empty_transcript"})
@@ -716,43 +734,67 @@ async def process_command_audio(application, websocket, device_id: str, pcm: byt
         "model": stt_metadata["model"],
         "language": stt_metadata["language"],
         "transcript_characters": len(transcript),
-        "user_id": verification.user_id,
+        "user_id": user_id,
     })
+    if (
+        verification.confidence is not None
+        and verification.confidence >= min(0.99, settings.biometric_threshold + 0.12)
+        and len(pcm) >= 3 * 16_000 * 2
+        and application.state.voice_profile_adapted_dates.get(user_id)
+        != datetime.now(timezone.utc).date().isoformat()
+    ):
+        try:
+            adapted = await asyncio.to_thread(_adapt_owner_voice, application, user_id, pcm)
+        except BiometricUnavailable as exc:
+            logger.warning("Owner voice profile adaptation was skipped: %s", exc)
+        else:
+            if adapted:
+                application.state.voice_profile_adapted_dates[user_id] = (
+                    datetime.now(timezone.utc).date().isoformat()
+                )
+                logger.info("Adapted owner voice profile from a high-confidence command for %s", user_id)
     await _send_json(websocket, device_id, "audio.transcription", {
         "text": transcript,
         "language": stt_metadata["language"],
     })
-    try:
-        await asyncio.to_thread(
-            record_interaction,
-            application.state.db_factory,
-            settings,
-            user_id=verification.user_id,
-            pcm=pcm,
-            transcript=transcript,
-            language=str(stt_metadata["language"]),
-        )
-    except PersonalizationUnavailable as exc:
-        logger.error("Personalized voice history was not stored: %s", exc)
-        await _send_json(websocket, device_id, "device.error", {
-            "code": "personalization_storage_unavailable",
-        })
     reply = await asyncio.to_thread(
-        private_memory.route, application.state.db_factory, settings, verification.user_id, transcript,
-        verified=verification.reason == "verified",
+        private_memory.route, application.state.db_factory, settings, user_id, transcript,
     )
-    if reply == "I couldn't find that in your private facts." and verification.reason == "verified":
+    if reply == "I couldn't find that in your private facts.":
         semantic = await private_memory.semantic_recall(
-            application.state.db_factory, settings, verification.user_id, transcript, verified=True,
+            application.state.db_factory, settings, user_id, transcript,
         )
         if semantic is not None:
             reply = semantic
     if reply is None:
-        reply = await _resolve(application, device_id, verification.user_id, transcript, websocket)
+        reply = await _resolve(application, device_id, user_id, transcript, websocket)
     application.state.wake_briefings.pop(device_id, None)
-    _audit(application, device_id, "voice.response", "success", {"user_id": verification.user_id})
+    _audit(application, device_id, "voice.response", "success", {"user_id": user_id})
     await _speak(application, websocket, device_id, reply)
+    application.state.relisten[device_id] = True
     go_home_after_reply(application, websocket, device_id)
+
+
+def _adapt_owner_voice(application, user_id: str, pcm: bytes) -> bool:
+    with application.state.db_factory() as db:
+        enrollment = db.get(VoiceEnrollment, user_id)
+        if enrollment is None:
+            return False
+        existing_embedding = enrollment.encrypted_embedding
+    try:
+        updated_embedding = adapt_enrollment(_wav(pcm), existing_embedding)
+    except ValueError as exc:
+        logger.info("Owner voice sample was not suitable for adaptation: %s", exc)
+        return False
+    if updated_embedding is None:
+        return False
+    with application.state.db_factory() as db:
+        enrollment = db.get(VoiceEnrollment, user_id)
+        if enrollment is None or enrollment.encrypted_embedding != existing_embedding:
+            return False
+        enrollment.encrypted_embedding = updated_embedding
+        db.commit()
+        return True
 
 
 def is_echo_guarded(application, device_id: str) -> bool:

@@ -7,7 +7,7 @@
 
 namespace DeviceDisplay {
 
-enum class GameLayout : uint8_t { Text = 0, TicTacToe = 1, Hangman = 2, Quiz = 3 };
+enum class GameLayout : uint8_t { Text = 0, TicTacToe = 1, Hangman = 2, Quiz = 3, Sudoku = 4 };
 
 struct GameView {
     GameLayout layout = GameLayout::Text;
@@ -19,6 +19,8 @@ struct GameView {
     char rows[8][32]{};
     uint8_t row_count = 0;
     char board[9]{' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' '};
+    uint8_t sudoku[81]{};
+    int8_t selected_cell = -1;
     char masked[16]{};
     uint8_t mistakes = 0;
     uint8_t max_mistakes = 6;
@@ -44,6 +46,7 @@ esp_err_t set_dashboard(
     uint16_t notes,
     uint16_t notifications,
     uint16_t alarms,
-    const char* emoji = nullptr);
+    const char* emoji = nullptr,
+    uint32_t home_hold_ms = 4000);
 
 }

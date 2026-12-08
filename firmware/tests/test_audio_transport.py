@@ -211,3 +211,26 @@ def test_audio_queues_are_psram_backed_and_online_tone_plays_on_ip() -> None:
     assert "xQueueCreateWithCaps(PLAYBACK_QUEUE_BLOCKS, sizeof(PcmBlock), MALLOC_CAP_SPIRAM)" in audio
     assert 'std::strcmp(effect, "online") == 0' in audio
     assert 'AudioI2S::queue_sound_effect("online");' in network
+
+
+def test_voice_session_stays_listening_until_idle_or_explicit_stop() -> None:
+    voice = (ROOT / "main" / "device_voice.cpp").read_text()
+    network = (ROOT / "main" / "device_network.cpp").read_text()
+
+    assert "constexpr int64_t SESSION_TIMEOUT_US = 25LL * 1000 * 1000;" in voice
+    assert "if (result->vad_state == VAD_SPEECH)" in voice
+    assert "last_activity_us = esp_timer_get_time();" in voice
+    assert "std::atomic_bool online_session_active{false};" in voice
+    assert "if (online_session_active.load() && command != CMD_SLEEP)" in voice
+
+    online_command = voice.split("if (command == CMD_ONLINE)", 1)[1].split(
+        "if (command == CMD_SLEEP)", 1
+    )[0]
+    assert "DeviceVoice::start_online_session();" in online_command
+    assert "sleep_requested.store(true);" not in online_command
+
+    assert "void refresh_online_session()" in voice
+    assert "forward_until_us.compare_exchange_weak" in voice
+    assert 'DeviceVoice::refresh_online_session();' in network
+    assert 'DeviceVoice::end_online_session();' in network
+    assert 'std::strcmp(animation->valuestring, "idle") == 0' in network

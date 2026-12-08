@@ -31,7 +31,8 @@ namespace
         Word,
         Dice,
         Roulette,
-        Symbols
+        Symbols,
+        Sudoku
     };
 
     struct GameInfo
@@ -52,6 +53,7 @@ namespace
         {Game::Dice, "dice", "DICE", "dice"},
         {Game::Roulette, "roulette", "ROULETTE", "roulette"},
         {Game::Symbols, "symbols", "DECISION SYMBOLS", "symbols"},
+        {Game::Sudoku, "sudoku", "SUDOKU", "sudoku"},
     };
     constexpr size_t GAME_COUNT = sizeof(GAMES) / sizeof(GAMES[0]);
 
@@ -181,6 +183,12 @@ namespace
     int word_hits = 0;
     bool word_used[12];
     char word_last[32];
+
+    // Sudoku
+    uint8_t sudoku_solution[81]{};
+    uint8_t sudoku_grid[81]{};
+    bool sudoku_clue[81]{};
+    int sudoku_selected_cell = -1;
 
     // Compact persistent result log: 17 bytes per record, 64 records, synced records are evicted first.
     constexpr char LOG_NAMESPACE[] = "gamelog";
@@ -1420,6 +1428,197 @@ namespace
         }
     }
 
+    void sudoku_render()
+    {
+        DeviceDisplay::GameView view;
+        view.layout = DeviceDisplay::GameLayout::Sudoku;
+        std::snprintf(view.title, sizeof(view.title), "SUDOKU");
+        std::memcpy(view.sudoku, sudoku_grid, sizeof(sudoku_grid));
+        view.selected_cell = static_cast<int8_t>(sudoku_selected_cell);
+        if (finished)
+        {
+            std::snprintf(view.status, sizeof(view.status), "PUZZLE SOLVED");
+            std::snprintf(view.line1, sizeof(view.line1), "SAY AGAIN OR STOP");
+        }
+        else if (sudoku_selected_cell >= 0)
+        {
+            std::snprintf(view.status, sizeof(view.status), "SELECTED R%d C%d",
+                          sudoku_selected_cell / 9 + 1, sudoku_selected_cell % 9 + 1);
+            std::snprintf(view.line1, sizeof(view.line1), "SAY VALUE OR CLEAR");
+        }
+        else
+        {
+            std::snprintf(view.status, sizeof(view.status), "PICK ROW AND COLUMN");
+            std::snprintf(view.line1, sizeof(view.line1), "SAY ROW, THEN COLUMN");
+        }
+        show(view);
+    }
+
+    void sudoku_start(DeviceGames::Reply &reply)
+    {
+        const unsigned digit_shift = random_below(9);
+        for (int row = 0; row < 9; ++row)
+        {
+            for (int column = 0; column < 9; ++column)
+            {
+                const int base = (row * 3 + row / 3 + column) % 9;
+                sudoku_solution[row * 9 + column] =
+                    static_cast<uint8_t>((base + digit_shift) % 9 + 1);
+            }
+        }
+        std::memcpy(sudoku_grid, sudoku_solution, sizeof(sudoku_solution));
+        std::fill(sudoku_clue, sudoku_clue + 81, true);
+        for (int blanks = 0; blanks < 36; )
+        {
+            const size_t cell = random_below(81);
+            if (sudoku_clue[cell])
+            {
+                sudoku_clue[cell] = false;
+                sudoku_grid[cell] = 0;
+                ++blanks;
+            }
+        }
+        sudoku_selected_cell = -1;
+        finished = false;
+        sudoku_render();
+        say(reply, "Sudoku. Say a row and column to select a square, then say its value from one to nine. "
+                   "The puzzle has thirty six empty squares. Say clear cell to undo a value.");
+        reply.sound = "success";
+    }
+
+    bool sudoku_cell_from_command(const char *normalized, int &cell)
+    {
+        char tokens[24][20];
+        const size_t count = tokenize(normalized, tokens, 24);
+        int row = 0;
+        int column = 0;
+        bool have_row = false;
+        bool have_column = false;
+        for (size_t index = 0; index + 1 < count; ++index)
+        {
+            if (std::strcmp(tokens[index], "row") == 0)
+                have_row = parse_number(tokens[index + 1], row);
+            else if (std::strcmp(tokens[index], "column") == 0)
+                have_column = parse_number(tokens[index + 1], column);
+        }
+        if (!have_row || !have_column || row < 1 || row > 9 || column < 1 || column > 9)
+            return false;
+        cell = (row - 1) * 9 + column - 1;
+        return true;
+    }
+
+    void sudoku_input(const char *normalized, DeviceGames::Reply &reply)
+    {
+        if (finished)
+        {
+            if (wants_restart(normalized))
+                sudoku_start(reply);
+            else
+                reply.handled = false;
+            return;
+        }
+        int cell = -1;
+        if (sudoku_cell_from_command(normalized, cell))
+        {
+            if (sudoku_clue[cell])
+            {
+                sudoku_selected_cell = -1;
+                sudoku_render();
+                say(reply, "That square is a clue. Pick an empty square.");
+                reply.sound = "error";
+                return;
+            }
+            sudoku_selected_cell = cell;
+            sudoku_render();
+            say(reply, "Selected row %d, column %d. Say a number from one to nine, or clear cell.",
+                cell / 9 + 1, cell % 9 + 1);
+            return;
+        }
+        if (std::strstr(normalized, "clear cell") != nullptr)
+        {
+            if (sudoku_selected_cell < 0)
+            {
+                say(reply, "Select an empty square first by saying its row and column.");
+                reply.sound = "error";
+                return;
+            }
+            sudoku_grid[sudoku_selected_cell] = 0;
+            sudoku_selected_cell = -1;
+            sudoku_render();
+            say(reply, "Cleared that square. Select another row and column.");
+            reply.sound = "move";
+            return;
+        }
+        if (sudoku_selected_cell < 0)
+        {
+            reply.handled = false;
+            return;
+        }
+        int value = 0;
+        if (!parse_number(normalized, value) || value < 1 || value > 9)
+        {
+            say(reply, "Say a number from one to nine, or clear cell.");
+            reply.sound = "error";
+            return;
+        }
+        if (value != sudoku_solution[sudoku_selected_cell])
+        {
+            say(reply, "That number does not fit the puzzle. Try another value.");
+            reply.sound = "error";
+            return;
+        }
+        const int row = sudoku_selected_cell / 9;
+        const int column = sudoku_selected_cell % 9;
+        for (int index = 0; index < 9; ++index)
+        {
+            if ((index != column && sudoku_grid[row * 9 + index] == value) ||
+                (index != row && sudoku_grid[index * 9 + column] == value))
+            {
+                say(reply, "That number already appears in the row or column. Try another value.");
+                reply.sound = "error";
+                return;
+            }
+        }
+        const int box_row = row / 3 * 3;
+        const int box_column = column / 3 * 3;
+        for (int box_y = 0; box_y < 3; ++box_y)
+        {
+            for (int box_x = 0; box_x < 3; ++box_x)
+            {
+                const int index = (box_row + box_y) * 9 + box_column + box_x;
+                if (index != sudoku_selected_cell && sudoku_grid[index] == value)
+                {
+                    say(reply, "That number already appears in the square. Try another value.");
+                    reply.sound = "error";
+                    return;
+                }
+            }
+        }
+        sudoku_grid[sudoku_selected_cell] = static_cast<uint8_t>(value);
+        sudoku_selected_cell = -1;
+        bool complete = true;
+        for (size_t index = 0; index < 81; ++index)
+        {
+            if (sudoku_grid[index] == 0)
+            {
+                complete = false;
+                break;
+            }
+        }
+        if (complete && std::memcmp(sudoku_grid, sudoku_solution, sizeof(sudoku_grid)) == 0)
+        {
+            finished = true;
+            conclude("win", 1, 1, 36);
+            sudoku_render();
+            say(reply, "Sudoku solved. Great work! Say play again, or stop.");
+            reply.sound = "success";
+            return;
+        }
+        sudoku_render();
+        say(reply, "Placed %d. Select another empty square.", value);
+        reply.sound = "move";
+    }
+
     void conclude_abandoned()
     {
         switch (current)
@@ -1447,6 +1646,9 @@ namespace
             break;
         case Game::Word:
             conclude("abandoned", word_hits, WORD_TARGET, word_turns);
+            break;
+        case Game::Sudoku:
+            conclude("abandoned", 0, 1, 36);
             break;
         case Game::Dice:
         case Game::Roulette:
@@ -1495,11 +1697,11 @@ namespace DeviceGames
         reset_reply(reply);
         reply.handled = true;
         DeviceDisplay::clear_game_view();
-        const char *items[] = {"TIC TAC TOE  HANGMAN", "ROCK PAPER SCISSORS", "NUMBER GUESSING TRIVIA", "WORD ASSOCIATION", "DICE ROULETTE SYMBOLS"};
-        DeviceDisplay::set_dashboard("games", "GAMES", "SAY PLAY AND A NAME", items, 5, 0, 0, 0, 0, 0);
+        const char *all_items[] = {"TIC TAC TOE  HANGMAN", "ROCK PAPER SCISSORS", "NUMBER GUESSING TRIVIA", "WORD ASSOCIATION", "SUDOKU  DICE  ROULETTE"};
+        DeviceDisplay::set_dashboard("games", "GAMES", "SAY PLAY AND A NAME", all_items, 5, 0, 0, 0, 0, 0);
         say(reply,
             "I have tic tac toe, rock paper scissors, number guessing, trivia, hangman, word association, "
-            "dice, roulette, and decision symbols. Say play and a name.");
+            "Sudoku, dice, roulette, and decision symbols. Say play and a name.");
         reply.sound = "notification";
         finish_reply(reply);
     }
@@ -1551,6 +1753,9 @@ namespace DeviceGames
         case Game::Symbols:
             finished = false;
             utility_turn(reply);
+            break;
+        case Game::Sudoku:
+            sudoku_start(reply);
             break;
         case Game::None:
             break;
@@ -1620,6 +1825,9 @@ namespace DeviceGames
             break;
         case Game::Word:
             word_input(normalized, reply);
+            break;
+        case Game::Sudoku:
+            sudoku_input(normalized, reply);
             break;
         case Game::Dice:
         case Game::Roulette:

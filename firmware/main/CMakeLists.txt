@@ -7,6 +7,9 @@ idf_component_register(
         "device_games.cpp" 
         "device_schedule.cpp" 
         "device_camera.cpp"
+        "device_storage.cpp"
+        "device_voice.cpp"
+        "device_upload.cpp"
     INCLUDE_DIRS 
         "../include"
     REQUIRES 
@@ -19,7 +22,11 @@ idf_component_register(
         esp_driver_gpio 
         esp_driver_i2c 
         esp_driver_spi 
+        esp_driver_uart
         esp_driver_ledc 
+        spiffs
+        esp_driver_sdmmc
+        fatfs
         esp_wifi 
         esp_netif 
         nvs_flash 
@@ -29,6 +36,7 @@ idf_component_register(
         app_update 
         cjson 
         lvgl
+        espressif__esp-sr
         esp_websocket_client 
         mbedtls
 )

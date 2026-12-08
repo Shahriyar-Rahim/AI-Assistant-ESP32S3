@@ -18,6 +18,7 @@ from app.schemas.protocol import ControlMessage
 from app.services import game_history
 from app.services.assistant.presenter import go_home_after_reply
 from app.services.schedule_sync import push_schedule, record_fired
+from app.services.memory_sync import push_memory_snapshot
 from app.services.audio.framing import AudioFrame, AudioFrameError
 from app.services.audio.vad import VadGate
 from app.services.audio.verification import append_device_recording
@@ -181,20 +182,19 @@ async def device_audio(websocket: WebSocket, device_id: str) -> None:
             pcm = await command_queue.get()
             try:
                 await process_command_audio(websocket.app, websocket, device_id, pcm)
-                requested_relisten = websocket.app.state.relisten.pop(device_id, False)
-                if requested_relisten or websocket.app.state.device_games.get(device_id):
-                    vad.reset()
-                    command_active = False
-                    awaiting_command = True
-                    command_started_at = time.monotonic()
-                    await websocket.send_json({
-                        "protocol_version": 1,
-                        "message_id": f"listening-{uuid4()}",
-                        "device_id": device_id,
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
-                        "type": "animation.state",
-                        "payload": {"state": "listening"},
-                    })
+                websocket.app.state.relisten.pop(device_id, None)
+                vad.reset()
+                command_active = False
+                awaiting_command = True
+                command_started_at = time.monotonic()
+                await websocket.send_json({
+                    "protocol_version": 1,
+                    "message_id": f"listening-{uuid4()}",
+                    "device_id": device_id,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "type": "animation.state",
+                    "payload": {"state": "listening"},
+                })
             except WebSocketDisconnect:
                 return
             except Exception:
@@ -207,6 +207,18 @@ async def device_audio(websocket: WebSocket, device_id: str) -> None:
                         "timestamp": datetime.now(timezone.utc).isoformat(),
                         "type": "device.error",
                         "payload": {"code": "voice_processing_failed"},
+                    })
+                    vad.reset()
+                    command_active = False
+                    awaiting_command = True
+                    command_started_at = time.monotonic()
+                    await websocket.send_json({
+                        "protocol_version": 1,
+                        "message_id": f"listening-{uuid4()}",
+                        "device_id": device_id,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "type": "animation.state",
+                        "payload": {"state": "listening"},
                     })
                 except (WebSocketDisconnect, RuntimeError):
                     return
@@ -316,6 +328,8 @@ async def device_audio(websocket: WebSocket, device_id: str) -> None:
 
         if "local_schedule" in websocket.app.state.device_capabilities.get(device_id, ()):
             await push_schedule(websocket.app, device_id, websocket)
+        if "local_memory" in websocket.app.state.device_capabilities.get(device_id, ()):
+            await push_memory_snapshot(websocket.app, device_id, websocket)
         await websocket.send_json({
             "protocol_version": 1,
             "message_id": "server-ready",
@@ -636,7 +650,7 @@ async def device_audio(websocket: WebSocket, device_id: str) -> None:
                             })
 
                 if (awaiting_command and not websocket.app.state.device_games.get(device_id)
-                        and now_monotonic - command_started_at > 30):
+                        and now_monotonic - command_started_at > 25):
                     awaiting_command = False
                     websocket.app.state.wake_briefings.pop(device_id, None)
                     go_home_after_reply(websocket.app, websocket, device_id, hold=0.0)
@@ -716,6 +730,9 @@ async def device_audio(websocket: WebSocket, device_id: str) -> None:
                             "timestamp": datetime.now(timezone.utc).isoformat(),
                             "network_rtt_ms": rtt_ms,
                         })
+                elif control.type == "memory.request":
+                    if "local_memory" in websocket.app.state.device_capabilities.get(device_id, ()):
+                        await push_memory_snapshot(websocket.app, device_id, websocket)
                 elif control.type == "schedule.fired":
                     await asyncio.to_thread(record_fired, websocket.app.state.db_factory, device_id, control.payload)
                 elif control.type == "game.history":

@@ -97,6 +97,46 @@ def create_enrollment(audio: bytes) -> str:
     return _fernet().encrypt(embedding.tobytes()).decode()
 
 
+def adapt_enrollment(audio: bytes, encrypted_embedding: str) -> str | None:
+    """Gently adapt an enrollment using a long, high-confidence owner utterance."""
+    from cryptography.fernet import InvalidToken
+
+    waveform, sample_rate = _audio_array(audio, min_seconds=3.0, min_rms=0.005)
+    import numpy as np
+    try:
+        from resemblyzer import preprocess_wav
+        processed = preprocess_wav(waveform, source_sr=sample_rate)
+        sample = np.asarray(_encoder().embed_utterance(processed), dtype=np.float32)
+        reference_bytes = _fernet().decrypt(encrypted_embedding.encode())
+    except InvalidToken as exc:
+        raise BiometricUnavailable("stored voice embedding could not be decrypted") from exc
+    except BiometricUnavailable:
+        raise
+    except (ValueError, RuntimeError, OSError) as exc:
+        raise BiometricUnavailable("voice embedding model could not process the sample") from exc
+
+    reference = np.frombuffer(reference_bytes, dtype="<f4").astype(np.float32)
+    if (sample.ndim != 1 or sample.shape != reference.shape or sample.size < 10
+            or not np.isfinite(sample).all() or not np.isfinite(reference).all()):
+        raise BiometricUnavailable("voice embedding dimensions are invalid")
+    sample_norm = float(np.linalg.norm(sample))
+    reference_norm = float(np.linalg.norm(reference))
+    if sample_norm == 0 or reference_norm == 0:
+        return None
+    sample /= sample_norm
+    reference /= reference_norm
+    similarity = float(np.dot(sample, reference))
+    if similarity < 0.88:
+        return None
+
+    updated = (reference * 0.98) + (sample * 0.02)
+    updated_norm = float(np.linalg.norm(updated))
+    if updated_norm == 0:
+        return None
+    updated /= updated_norm
+    return _fernet().encrypt(updated.astype("<f4").tobytes()).decode()
+
+
 def compare_voice(audio: bytes, encrypted_embedding: str) -> float:
     from cryptography.fernet import InvalidToken
 

@@ -22,6 +22,7 @@ def personalization_status(
     request: Request,
     user: User = Depends(require_user),
 ) -> dict[str, object]:
+    settings = request.app.state.settings
     with request.app.state.db_factory() as db:
         profile = db.get(VoiceLearningProfile, user.id)
         stored_count = db.scalar(
@@ -31,8 +32,14 @@ def personalization_status(
         "enabled": profile.enabled if profile else False,
         "interaction_count": profile.interaction_count if profile else 0,
         "stored_audio_count": stored_count,
-        "audio_retention_days": request.app.state.settings.personalization_audio_retention_days,
-        "encryption_configured": bool(request.app.state.settings.voice_encryption_key),
+        "audio_retention_days": settings.personalization_audio_retention_days,
+        "encryption_configured": bool(settings.voice_encryption_key),
+        "private_facts_enabled": bool(settings.voice_encryption_key),
+        "mem0_enabled": settings.mem0_enabled,
+        "mem0_configured": bool(
+            settings.mem0_enabled and settings.private_memory_model and settings.mem0_embedding_model
+            and settings.mem0_embedding_dimensions
+        ),
     }
 
 

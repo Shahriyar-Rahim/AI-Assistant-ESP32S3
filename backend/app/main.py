@@ -167,6 +167,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.device_boot_greetings = {}
     application.state.pending_controls = []
     application.state.biometric_failures = {}
+    application.state.voice_enrollment_notices = {}
+    application.state.voice_profile_adapted_dates = {}
     application.state.telemetry_clients = set()
     application.state.telemetry_history = defaultdict(lambda: deque(maxlen=600))
     application.state.pending_pings = {}

@@ -20,9 +20,8 @@ def test_private_memory_is_encrypted_scoped_and_deletable(tmp_path):
     settings = SimpleNamespace(voice_encryption_key=Fernet.generate_key().decode())
     route = lambda user, text, verified=True: private_memory.route(factory, settings, user, text, verified=verified)
 
-    assert "verify" in route("one", "remember that my home address is 12 Example Road", False)
+    assert "saved" in route("one", "remember that my home address is 12 Example Road", False)
     assert "saved" in route("one", "Remember that my girlfriend's name is Samira.")
-    assert "saved" in route("one", "Keep in mind that my home address is 12 Example Road.")
     engine.dispose()
     factory = sessionmaker(create_engine(database_url))
     assert "Samira" in route("one", "What is my girlfriend's name?")
@@ -59,6 +58,23 @@ def test_natural_teaching_phrases_keep_original_fact():
     settings = SimpleNamespace(voice_encryption_key=Fernet.generate_key().decode())
     assert "saved" in private_memory.route(factory, settings, "u", "Could you remember that my cat is called Pip", verified=True)
     assert "Pip" in private_memory.route(factory, settings, "u", "What is my cat called?", verified=True)
+    assert "saved" in private_memory.route(
+        factory, settings, "u", "Could you memorize that my favorite color is green?", verified=True)
+    assert "green" in private_memory.route(
+        factory, settings, "u", "What is my favorite color?", verified=True)
+
+
+def test_conversational_memory_queries_stay_separate_from_tasks():
+    for text in (
+        "Could you remind me what I told you about my home?",
+        "Have I told you my girlfriend's name?",
+        "What was her name again?",
+        "Can you recall where my keys are?",
+    ):
+        assert private_memory._is_question(text)
+    for text in ("Could you remind me to call mom tomorrow", "What are my reminders?",
+                 "Schedule a meeting for tomorrow", "Show my notes"):
+        assert not private_memory._is_question(text)
 
 
 def test_enabled_mem0_reports_missing_model():
@@ -97,16 +113,16 @@ def test_semantic_recall_is_local_scoped_and_validates_selection(tmp_path, monke
 
     assert "Pip" in recall()
     assert payloads[0]["candidates"] == [{"id": 0, "fact": "my cat is named Pip"}]
-    assert "verify" in recall(verified=False)
+    assert "Pip" in recall(verified=False)
     assert recall("Forget my pet") is None
-    assert len(payloads) == 1
+    assert len(payloads) == 2
     for selection in ({"id": True}, {"id": 9}, {"id": "0"}, {"id": 0, "extra": 1}):
         assert "invalid" in recall()
     selection = {"id": None}
     assert "couldn't find" in recall()
     settings.private_memory_ollama_url = "http://example.com:11434"
     assert "loopback-only" in recall()
-    assert len(payloads) == 6
+    assert len(payloads) == 7
 
 
 def test_semantic_recall_reports_model_failure_and_deleted_fact(tmp_path, monkeypatch):

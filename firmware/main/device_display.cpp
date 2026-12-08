@@ -977,6 +977,34 @@ namespace
             draw_line(left + 39, top + 44, left + 47, top + 58, COLOR_FACE, 2);
     }
 
+    void draw_sudoku(const DeviceDisplay::GameView &view, int left, int top, int cell)
+    {
+        const int size = cell * 9;
+        for (int row = 0; row < 9; ++row)
+        {
+            for (int column = 0; column < 9; ++column)
+            {
+                const int index = row * 9 + column;
+                const int x = left + column * cell;
+                const int y = top + row * cell;
+                if (index == view.selected_cell)
+                    fill_rect(x + 1, y + 1, cell - 1, cell - 1, COLOR_HEADER);
+                if (view.sudoku[index] != 0)
+                {
+                    char value[2] = {static_cast<char>('0' + view.sudoku[index]), '\0'};
+                    draw_text(value, x + cell / 2 - 2, y + cell / 2 - 3, 1,
+                              index == view.selected_cell ? COLOR_FACE : COLOR_TEXT, 1);
+                }
+            }
+        }
+        for (int line = 0; line <= 9; ++line)
+        {
+            const int thickness = line % 3 == 0 ? 2 : 1;
+            fill_rect(left, top + line * cell, size, thickness, COLOR_ACCENT);
+            fill_rect(left + line * cell, top, thickness, size, COLOR_ACCENT);
+        }
+    }
+
     void draw_game_screen()
     {
         const auto &view = display_model.game;
@@ -999,6 +1027,13 @@ namespace
                 draw_text(view.status, 62, 14, 1, COLOR_TEXT, 16);
                 draw_text(view.line1, 62, 24, 1, COLOR_TEXT, 16);
                 draw_text(live, 62, 54, 1, COLOR_TEXT, 12);
+            }
+            else if (view.layout == DeviceDisplay::GameLayout::Sudoku)
+            {
+                draw_text(view.line1, 3, 15, 1, COLOR_TEXT, 20);
+                draw_text(view.line2, 3, 26, 1, COLOR_ACCENT, 20);
+                draw_text(view.status, 3, 39, 1, COLOR_FACE, 20);
+                draw_text(live, 3, 55, 1, COLOR_TEXT, 20);
             }
             else
             {
@@ -1039,6 +1074,13 @@ namespace
                 y += 10;
             }
             draw_text(view.status, 5, 104, 1, COLOR_FACE, 38);
+        }
+        else if (view.layout == DeviceDisplay::GameLayout::Sudoku)
+        {
+            draw_sudoku(view, 19, 23, 10);
+            draw_text(view.status, 5, 119, 1, COLOR_FACE, 38);
+            draw_text(view.line1, 5, 133, 1, COLOR_TEXT, 38);
+            draw_text(live, 5, 147, 1, COLOR_MUTED, 38);
         }
         else
         {
@@ -1425,7 +1467,7 @@ namespace DeviceDisplay
 
         spi_bus_config_t bus_config{};
         bus_config.mosi_io_num = HardwareConfig::TFT::MOSI;
-        bus_config.miso_io_num = -1;
+        bus_config.miso_io_num = HardwareConfig::Storage::MISO;
         bus_config.sclk_io_num = HardwareConfig::TFT::SCK;
         bus_config.quadwp_io_num = -1;
         bus_config.quadhd_io_num = -1;
@@ -1604,7 +1646,8 @@ namespace DeviceDisplay
         uint16_t notes,
         uint16_t notifications,
         uint16_t alarms,
-        const char *emoji)
+        const char *emoji,
+        uint32_t home_hold_ms)
     {
         if (display_mutex == nullptr || page == nullptr || title == nullptr || detail == nullptr ||
             item_count > MAX_DISPLAY_ITEMS || (item_count > 0 && items == nullptr))
@@ -1629,7 +1672,7 @@ namespace DeviceDisplay
         display_model.alarms = alarms;
         display_lifecycle.show_page(std::strcmp(page, "home") == 0,
                                     static_cast<uint32_t>(xTaskGetTickCount()),
-                                    static_cast<uint32_t>(pdMS_TO_TICKS(4000)));
+                                    static_cast<uint32_t>(pdMS_TO_TICKS(home_hold_ms)));
         display_model.dirty = true;
         xSemaphoreGive(display_mutex);
         return ESP_OK;

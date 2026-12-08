@@ -47,7 +47,7 @@ class Settings:
     tts_voice: str = "alloy"
     anti_spoof_model_path: str = ""
     anti_spoof_threshold: float = 0.8
-    biometric_mode: str = "enforce"
+    biometric_mode: str = "enrolled_only"
     redis_url: str = ""
     rate_limit_per_minute: int = 120
     allowed_hosts: tuple[str, ...] = ("*",)
@@ -95,7 +95,7 @@ class Settings:
         tts_model = os.getenv("TTS_MODEL", "gpt-4o-mini-tts").strip()
         tts_voice = os.getenv("TTS_VOICE", "alloy").strip()
         anti_spoof_threshold = float(os.getenv("ANTI_SPOOF_THRESHOLD", "0.8"))
-        biometric_mode = os.getenv("BIOMETRIC_MODE", "enforce").strip().lower()
+        biometric_mode = os.getenv("BIOMETRIC_MODE", "enrolled_only").strip().lower()
         if biometric_mode not in {"enforce", "enrolled_only"}:
             raise ValueError("BIOMETRIC_MODE must be 'enforce' or 'enrolled_only'")
         rate_limit = int(os.getenv("RATE_LIMIT_PER_MINUTE", "120"))

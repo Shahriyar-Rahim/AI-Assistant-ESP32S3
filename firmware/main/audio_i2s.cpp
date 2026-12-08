@@ -18,8 +18,11 @@ const char* TAG = "audio_i2s";
 i2s_chan_handle_t rx_channel = nullptr;
 i2s_chan_handle_t tx_channel = nullptr;
 QueueHandle_t pcm_queue = nullptr;
+QueueHandle_t local_pcm_queue = nullptr;
 QueueHandle_t playback_queue = nullptr;
 std::atomic_bool capture_enabled{true};
+std::atomic_bool local_capture_enabled{false};
+std::atomic_bool playback_is_active{false};
 std::atomic_bool startup_sound_active{false};
 std::atomic<unsigned> playback_volume{100};
 constexpr UBaseType_t CAPTURE_QUEUE_BLOCKS = 100;
@@ -42,6 +45,7 @@ void capture_task(void*) {
     TickType_t last_capture_wake = xTaskGetTickCount();
     TickType_t last_audio_diagnostic = xTaskGetTickCount();
     uint32_t dropped_blocks = 0;
+    uint32_t dropped_local_blocks = 0;
     uint32_t empty_reads = 0;
     uint64_t captured_square_sum = 0;
     uint32_t captured_sample_count = 0;
@@ -118,6 +122,22 @@ void capture_task(void*) {
                 last_overflow_log = now;
             }
         }
+        if (local_capture_enabled.load() && local_pcm_queue != nullptr &&
+            xQueueSend(local_pcm_queue, &block, 0) != pdTRUE) {
+            ++dropped_local_blocks;
+            AudioI2S::PcmBlock discarded{};
+            xQueueReceive(local_pcm_queue, &discarded, 0);
+            if (xQueueSend(local_pcm_queue, &block, 0) != pdTRUE) {
+                ESP_LOGE(TAG, "Offline recognition queue remained full after dropping the oldest block");
+            }
+            const TickType_t now = xTaskGetTickCount();
+            if (now - last_overflow_log >= pdMS_TO_TICKS(5000)) {
+                ESP_LOGW(TAG, "Offline recognition queue dropped %lu old audio blocks",
+                    static_cast<unsigned long>(dropped_local_blocks));
+                dropped_local_blocks = 0;
+                last_overflow_log = now;
+            }
+        }
         vTaskDelayUntil(&last_capture_wake, CAPTURE_BLOCK_PERIOD);
     }
 }
@@ -127,6 +147,7 @@ void playback_task(void*) {
     bool amplifier_enabled = false;
     while (true) {
         if (xQueueReceive(playback_queue, &block, AMPLIFIER_IDLE_TIMEOUT) != pdTRUE) {
+            playback_is_active.store(false);
             if (amplifier_enabled && !startup_sound_active.load()) {
                 const esp_err_t mute_result = set_amplifier_enabled(false);
                 if (mute_result != ESP_OK) {
@@ -136,6 +157,7 @@ void playback_task(void*) {
             }
             continue;
         }
+        playback_is_active.store(true);
         if (block.sample_count == 0 || block.sample_count > HardwareConfig::Audio::CAPTURE_SAMPLES) {
             ESP_LOGE(TAG, "Discarding invalid amplifier playback block");
             continue;
@@ -201,8 +223,12 @@ esp_err_t initialize() {
 
     // PSRAM-backed queues absorb Wi-Fi stalls (capture, ~2 s) and bursty TTS delivery (playback, ~5 s).
     pcm_queue = xQueueCreateWithCaps(CAPTURE_QUEUE_BLOCKS, sizeof(PcmBlock), MALLOC_CAP_SPIRAM);
+    local_pcm_queue = xQueueCreateWithCaps(32, sizeof(PcmBlock), MALLOC_CAP_SPIRAM);
     playback_queue = xQueueCreateWithCaps(PLAYBACK_QUEUE_BLOCKS, sizeof(PcmBlock), MALLOC_CAP_SPIRAM);
     if (pcm_queue == nullptr || playback_queue == nullptr) return ESP_ERR_NO_MEM;
+    if (local_pcm_queue == nullptr) {
+        ESP_LOGW(TAG, "Could not allocate the optional offline recognition queue");
+    }
 
     i2s_chan_config_t rx_config = I2S_CHANNEL_DEFAULT_CONFIG(
         HardwareConfig::Microphone::I2S_PORT, I2S_ROLE_MASTER);
@@ -255,7 +281,9 @@ esp_err_t initialize() {
     if (result != ESP_OK) return result;
     result = i2s_channel_enable(tx_channel);
     if (result != ESP_OK) return result;
-    if (xTaskCreate(capture_task, "mic_capture", 4096, nullptr, configMAX_PRIORITIES - 3, nullptr) != pdPASS) {
+    if (xTaskCreateWithCaps(capture_task, "mic_capture", 8192, nullptr,
+                            configMAX_PRIORITIES - 3, nullptr,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     if (xTaskCreate(playback_task, "speaker_playback", 4096, nullptr, configMAX_PRIORITIES - 3, nullptr) != pdPASS) {
@@ -424,8 +452,29 @@ esp_err_t set_capture_enabled(bool enabled) {
     return result;
 }
 
+esp_err_t set_local_capture_enabled(bool enabled) {
+    if (enabled && local_pcm_queue == nullptr) return ESP_ERR_NO_MEM;
+    local_capture_enabled.store(enabled);
+    if (!enabled && local_pcm_queue != nullptr) {
+        xQueueReset(local_pcm_queue);
+    }
+    return ESP_OK;
+}
+
+bool playback_active() {
+    return playback_is_active.load();
+}
+
 QueueHandle_t capture_queue() {
     return pcm_queue;
+}
+
+QueueHandle_t local_capture_queue() {
+    return local_pcm_queue;
+}
+
+void clear_capture_queue() {
+    if (pcm_queue != nullptr) xQueueReset(pcm_queue);
 }
 
 esp_err_t queue_playback(const int16_t* samples, size_t sample_count) {

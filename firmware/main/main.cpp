@@ -1,6 +1,9 @@
 #include "audio_i2s.h"
 #include "device_camera.h"
 #include "device_network.h"
+#include "device_storage.h"
+#include "device_upload.h"
+#include "device_voice.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "hardware_config.h"
@@ -15,16 +18,6 @@ extern "C" void app_main() {
     result = AudioI2S::set_capture_enabled(false);
     if (result != ESP_OK) {
         ESP_LOGE("assistant", "Cannot pause microphone for startup sound: %s", esp_err_to_name(result));
-    } else {
-        result = AudioI2S::play_startup_sound();
-        if (result != ESP_OK) {
-            ESP_LOGE("assistant", "Startup speaker check failed: %s", esp_err_to_name(result));
-        }
-        result = AudioI2S::set_capture_enabled(true);
-        if (result != ESP_OK) {
-            ESP_LOGE("assistant", "Cannot resume microphone after startup sound: %s", esp_err_to_name(result));
-            return;
-        }
     }
     if constexpr (HardwareConfig::Features::ENABLE_TFT || HardwareConfig::Features::ENABLE_OLED) {
         result = DeviceDisplay::initialize();
@@ -35,6 +28,50 @@ extern "C" void app_main() {
     result = DeviceNetwork::start();
     if (result != ESP_OK) {
         ESP_LOGE("assistant", "Network initialization failed: %s", esp_err_to_name(result));
+    } else {
+        result = AudioI2S::set_capture_enabled(false);
+        if (result != ESP_OK) {
+            ESP_LOGE("assistant", "Cannot pause microphone during Wi-Fi startup: %s", esp_err_to_name(result));
+            return;
+        }
+        const esp_err_t connection_result = DeviceNetwork::wait_until_connected(10000);
+        if (connection_result == ESP_OK) {
+            ESP_LOGI("assistant", "Wi-Fi connected before local assistant services start");
+        } else if (connection_result == ESP_ERR_TIMEOUT) {
+            ESP_LOGW("assistant", "Wi-Fi connection timed out; continuing in offline mode");
+        } else if (connection_result != ESP_ERR_INVALID_STATE) {
+            ESP_LOGW("assistant", "Wi-Fi is not ready yet: %s", esp_err_to_name(connection_result));
+        }
+    }
+    result = AudioI2S::set_capture_enabled(false);
+    if (result != ESP_OK) {
+        ESP_LOGE("assistant", "Cannot pause microphone for startup sound: %s", esp_err_to_name(result));
+    } else {
+        result = AudioI2S::play_startup_sound();
+        if (result != ESP_OK) {
+            ESP_LOGE("assistant", "Startup speaker check failed: %s", esp_err_to_name(result));
+        }
+    }
+    result = DeviceStorage::initialize();
+    if (result != ESP_OK) {
+        ESP_LOGE("assistant", "Onboard storage initialization failed: %s", esp_err_to_name(result));
+    } else if (DeviceStorage::available()) {
+        result = DeviceNetwork::request_memory_sync();
+        if (result != ESP_OK && result != ESP_ERR_INVALID_STATE) {
+            ESP_LOGW("assistant", "Backend memory sync request failed: %s", esp_err_to_name(result));
+        }
+    }
+    result = DeviceUpload::start();
+    if (result != ESP_OK) {
+        ESP_LOGE("assistant", "Serial SD uploader failed to start: %s", esp_err_to_name(result));
+    }
+    result = DeviceVoice::start();
+    if (result != ESP_OK && result != ESP_ERR_NOT_FOUND) {
+        ESP_LOGE("assistant", "Offline voice initialization failed: %s", esp_err_to_name(result));
+    }
+    result = AudioI2S::set_capture_enabled(true);
+    if (result != ESP_OK) {
+        ESP_LOGE("assistant", "Cannot enable microphone after assistant startup: %s", esp_err_to_name(result));
         return;
     }
 #ifndef DEVICE_USB_CAMERA_DISABLED

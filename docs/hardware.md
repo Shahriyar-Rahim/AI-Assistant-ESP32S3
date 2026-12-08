@@ -21,13 +21,13 @@ Firmware uses I2S0 as an independent 16 kHz microphone receiver. The microphone 
 |---|---|
 | VIN | VBUS/5 V supply, within the module rating |
 | GND | Common ground |
-| BCLK | GPIO 3 |
+| BCLK | GPIO 4 |
 | LRC | GPIO 8 |
 | DIN | GPIO 16 |
 | GAIN | GND |
-| SD/EN | GPIO 46, with a 10 kΩ pull-down to common GND |
+| SD/EN | GPIO 5, with a 10 kΩ pull-down to common GND |
 
-Connect the 4 Ω/8 Ω speaker across the amplifier's speaker output terminals, not to ground. Respect module, speaker, and power-supply current/thermal ratings. The amplifier has an independent I2S1 clock and DMA path. Add a 10 kΩ pull-down from SD/EN to common GND so the amplifier stays shut down while the ESP32 is resetting or its GPIO is not configured. Firmware also configures GPIO46 low at the beginning of audio initialization, enables the amplifier only for sound playback, and mutes it after 250 ms without queued audio. On boot it pauses microphone capture and plays a two-second 660 Hz sine tone on I2S1, writes a short silent tail, mutes the amplifier, then resumes capture before starting device networking. This is a real hardware output check; it does not depend on Wi-Fi or backend connectivity.
+Connect the 4 Ω/8 Ω speaker across the amplifier's speaker output terminals, not to ground. Respect module, speaker, and power-supply current/thermal ratings. The amplifier has an independent I2S1 clock and DMA path. Add a 10 kΩ pull-down from SD/EN to common GND so the amplifier stays shut down while the ESP32 is resetting or its GPIO is not configured. Firmware configures GPIO5 low at the beginning of audio initialization, enables the amplifier only for sound playback, and mutes it after 600 ms without queued audio. On boot it initializes networking first, pauses microphone capture while attempting Wi-Fi for up to 10 seconds, then plays a two-second 660 Hz sine tone on I2S1 and writes a short silent tail. Capture resumes after local voice services initialize; if Wi-Fi is not configured or times out, startup continues offline. The speaker check itself does not depend on backend connectivity.
 
 ## SSD1306 OLED display — I2C0
 
@@ -53,11 +53,47 @@ The firmware probes the common SSD1306 I²C addresses 0x3C and 0x3D during start
 | SCK | GPIO 12 |
 | LED (backlight positive) | GPIO 13 PWM, only if the TFT module's built-in current limiting and LED input current are GPIO-safe |
 
-The firmware initializes the ST7735 controller and renders a live text dashboard with todo/reminder/note/notification/alarm counts, weather, calendar entries, and game state. Voice game moves for Tic-Tac-Toe, Rock-Paper-Scissors, Number Guessing, Trivia, Hangman, and Word Association run on the ESP32-S3 itself (`firmware/main/device_games.cpp`): the backend relays recognized speech as `game.command` (list/start/input/stop), the device applies the rules and AI opponent, draws the live game screen, plays the sound effect, and answers with `game.event` carrying the text to speak. Simulated devices keep the backend-side game path (SIMULATED). Calendar notifications update the display and queue a generated alert tone. The face blinks while idle and animates its mouth, gaze, and slight head motion during listening/speech; mapped emoji icons and generated wake/game/notification tones are rendered/played through the existing display and I2S1 paths. General animation interpolation, physical tuning, and acoustic validation remain incomplete. Rendering uses the existing SPI2 driver and does not add a physical button. The TFT is selected only when no supported OLED responds at 0x3C/0x3D; the firmware cannot probe an SPI TFT's identity, so verify its wiring if neither display appears. It assumes the common 128×160 ST7735 panel mapping with zero row/column offset; some module revisions require a different tab/offset sequence or orientation. Confirm the exact board revision if the image is shifted, clipped, or color-inverted.
+The firmware initializes the ST7735 controller and renders a live text dashboard with todo/reminder/note/notification/alarm counts, weather, calendar entries, and game state. With ESP-SR models installed on the microSD card, wake-word detection, a constrained English command grammar, and the game state machines run locally; supported games include Tic-Tac-Toe, Sudoku, Rock-Paper-Scissors, Number Guessing, Trivia, Hangman, and Word Association. The optional connected backend path remains available when local models are unavailable or the user explicitly says “ask online.” Simulated devices keep the backend-side game path (SIMULATED). Calendar notifications update the display and queue a generated alert tone. The face blinks while idle and animates its mouth, gaze, and slight head motion during listening/speech; mapped emoji icons and generated wake/game/notification tones are rendered/played through the existing display and I2S1 paths. General animation interpolation, physical tuning, and acoustic validation remain incomplete. Rendering uses the existing SPI2 driver and does not add a physical button. The TFT is selected only when no supported OLED responds at 0x3C/0x3D; the firmware cannot probe an SPI TFT's identity, so verify its wiring if neither display appears. It assumes the common 128×160 ST7735 panel mapping with zero row/column offset; some module revisions require a different tab/offset sequence or orientation. Confirm the exact board revision if the image is shifted, clipped, or color-inverted.
 
 GPIO 13 LEDC brightness control is implemented for the TFT backlight pin. The reported module labels this pin `LED` and it has been confirmed to light when driven directly from GPIO13; use direct PWM only if the module's current limiting keeps the GPIO current within ESP32-S3 limits. Do not also connect that positive LED pin to 3.3 V when it is connected to GPIO13. If the module requires more current or lacks suitable current limiting, use an appropriate driver; the BC547 low-side circuit is not suitable for a positive-only LED input. Firmware build/source tests do not validate actual panel colors, offsets, OLED address, or backlight current.
 
-There is no physical button. The project does not assign GPIO 5.
+There is no physical button. GPIO 5 is assigned to the amplifier shutdown/enable signal.
+
+## microSD adapter — shared SPI2
+
+The six-pin SPI microSD adapter shares the TFT's MOSI and SCK lines. Keep each device's chip-select separate:
+
+| microSD adapter | Connection |
+|---|---|
+| VCC | 3.3 V |
+| GND | Common ground |
+| SCK / CLK | GPIO 12 (shared with TFT SCK) |
+| MOSI / DI | GPIO 11 (shared with TFT MOSI) |
+| MISO / DO | GPIO 6 |
+| CS / SS | GPIO 7 |
+
+Use 3.3 V logic; ESP32-S3 GPIO pins are not 5 V tolerant. Only power an adapter from 5 V if its exact documentation confirms an onboard regulator and 3.3 V logic-level shifting. Format the card as FAT32. The adapter shown has no card-detect switch, so firmware polls card status and cannot guarantee detection of a card swap while files are open.
+
+Ordinary local records and the compact backend memory snapshot are stored in the ESP32's onboard flash filesystem (`littlefs` partition label, SPIFFS format); they do not require a microSD card. The card is optional and is used for ESP-SR speech-model files and uploaded assets. If the card or models are unavailable, the status notice is transient, built-in memory remains available, and Wi-Fi/backend voice operation can continue when configured. The backend snapshot currently contains a bounded set of recent notes, todos, and device action counts; it does not merge locally created offline records back into the backend.
+
+After PlatformIO has downloaded ESP-SR (for example, after a firmware build), prepare the model folders on a mounted card from the repository root:
+
+```sh
+bash scripts/prepare_sd_card.sh /path/to/mounted-card
+```
+
+You can also transfer files over the board's USB-to-UART serial connection without removing the card from its adapter. Flash firmware containing the uploader, insert a FAT32 card, close any serial monitor using the port, install `pyserial`, then run:
+
+```sh
+python -m pip install pyserial
+bash scripts/prepare_sd_card.sh --serial /dev/ttyACM0
+```
+
+Replace `/dev/ttyACM0` with the board's actual serial port (for example, `COM5` on Windows). The uploader uses UART0 at 115200 baud. The host script waits for the firmware's ready message, sends files in acknowledged chunks, and the ESP32 checks each file's SHA-256 before replacing it on the card. Only files under `/models/`, `/audio/`, `/kb/`, and the root `kb_index.csv` can be uploaded. It does not format the card. Keep the ESP32 powered and connected until the script reports completion; if the card is absent or not FAT32, the upload will fail.
+
+The script copies Espressif's English `wn10_en_heybuddy` WakeNet10 and `mn7_en` MultiNet7 data, including MultiNet's FST files, into `/models/`. It renames the ESP32-S3 WakeNet `p1` data to the runtime filenames and gives the FST directory the metadata marker expected by ESP-SR's SD model scanner. It does not format the card or remove existing files. The firmware expects `/models/wn10_en_heybuddy/_MODEL_INFO_` and `/models/mn7_en/_MODEL_INFO_`; offline recognition starts only when both models are present. Logs and local data are written to the card root. To use the SD knowledge search, add `kb_index.csv` with rows in `keyword1;keyword2,kb/relative-file.txt,Title` format and put the matching text files under `/kb/`.
+
+English text-to-speech is not embedded. Voice commands can use optional prerecorded WAV prompts from `/audio/` (`wake.wav`, `reply.wav`, and `sd_inserted.wav`); files must be RIFF/WAVE, 16 kHz, mono, signed 16-bit PCM. The display shows local text responses and generated tones provide feedback; without a compatible recorded prompt, dynamic text answers are not spoken. When local speech models are unavailable or the card is removed, the existing backend audio path remains available. With local recognition active, microphone audio stays on-device unless the user says “ask online.” In that mode the ESP keeps forwarding audio through backend replies, renews the window when the backend returns to listening, and closes it when the backend returns to idle. The user can also say “stop listening” to close the online window locally. Both local and backend listening sessions return to idle after 25 seconds without speech.
 
 ## Wi-Fi setup and travel dashboard
 
@@ -75,7 +111,7 @@ This erases the firmware as well as configuration. Connect the board over USB an
 ## Before power-on
 
 1. Verify board pin numbering, module logic voltage, common ground, and all connections with power disconnected.
-2. Verify GPIO 46 strapping behavior on the specific board and amplifier module before relying on it as the shutdown/enable signal.
+2. Verify GPIO 5 strapping behavior on the specific board and amplifier module before relying on it as the shutdown/enable signal.
 3. Check that the selected N16R8 board has OPI PSRAM and 16 MB flash; the PlatformIO board definition cannot validate the physical module.
 4. Confirm speaker impedance, amplifier rating, USB/VBUS supply capacity, and backlight driver current.
 5. Flash and test microphone capture, playback, display buses, simultaneous audio, and thermal behavior individually before end-to-end use.

@@ -79,7 +79,7 @@ const configuredApi = (import.meta.env.VITE_API_URL ?? "").trim();
 const apiBase = (
   configuredApi && !configuredApi.includes(",")
     ? configuredApi
-    : `${window.location.protocol}//${window.location.hostname}:8000`
+    : window.location.origin
 ).replace(/\/$/, "");
 const tokenKey = "assistant-access-token";
 
@@ -2188,6 +2188,9 @@ function PersonalizationPage() {
         stored_audio_count: number;
         audio_retention_days: number;
         encryption_configured: boolean;
+        private_facts_enabled: boolean;
+        mem0_enabled: boolean;
+        mem0_configured: boolean;
       }>("/api/v1/assistant/personalization"),
   });
   const [error, setError] = useState("");
@@ -2284,6 +2287,33 @@ function PersonalizationPage() {
             Delete learned history
           </button>
         </div>
+      </section>
+      <section className="panel">
+        <div className="panel-heading">
+          <div>
+            <h2>Private facts and natural-language recall</h2>
+            <p>
+              {query.data?.mem0_configured
+                ? "Local Mem0 semantic search is configured."
+                : query.data?.mem0_enabled
+                  ? "Mem0 is enabled but its local model configuration is incomplete."
+                  : "Keyword recall is available; local semantic search is disabled."}
+            </p>
+          </div>
+          <span className="protocol-chip">
+            {query.data?.private_facts_enabled
+              ? "Encrypted storage ready"
+              : "Encryption key required"}
+          </span>
+        </div>
+        <p>
+          Teach a fact by voice with natural phrasing such as “Could you
+          memorize that my favorite color is green?” and ask it back in your
+          own words. Facts are stored encrypted for the verified speaker.
+          Mem0 builds a temporary local index from those facts; it does not
+          import contacts or files, learn silently, or guarantee every
+          paraphrase. Enroll and verify your voice before using private memory.
+        </p>
       </section>
     </>
   );

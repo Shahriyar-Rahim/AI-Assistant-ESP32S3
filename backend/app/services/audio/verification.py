@@ -140,9 +140,10 @@ def verify_command_audio(
     anti_spoof_model_path: str,
     anti_spoof_threshold: float,
     require_enrollment: bool = True,
+    owner_user_id: str | None = None,
 ) -> VerificationResult:
     duration = len(pcm) / (16_000 * 2)
-    if not require_enrollment:
+    if not require_enrollment and owner_user_id is None:
         with db_factory() as db:
             enrolled = db.execute(select(VoiceEnrollment.user_id).limit(1)).first() is not None
             primary = None if enrolled else db.execute(
@@ -158,8 +159,6 @@ def verify_command_audio(
                 return VerificationResult(False, "audio_quality_rejected")
             if primary is None:
                 return VerificationResult(False, "no_user_account")
-            if not replay_guard.accept(device_id, pcm):
-                return VerificationResult(False, "replayed_audio")
             _cache_device_sample(device_id, pcm, duration)
             return VerificationResult(True, "enrollment_not_required", None, primary)
 
@@ -172,28 +171,33 @@ def verify_command_audio(
         logger.warning("Biometric rejected: audio_quality_rejected (rms=%.1f clipped=%.3f)", rms, clipped_ratio)
         return VerificationResult(False, "audio_quality_rejected")
 
-    if not replay_guard.accept(device_id, pcm):
+    if (require_enrollment or owner_user_id is not None) and not replay_guard.accept(device_id, pcm):
         logger.warning("Biometric rejected: replayed_audio")
         return VerificationResult(False, "replayed_audio")
 
     _cache_device_sample(device_id, pcm, duration)
 
-    try:
-        liveness_score = bona_fide_score(pcm, anti_spoof_model_path)
-    except AntiSpoofUnavailable as exc:
-        logger.warning("Biometric rejected: anti_spoof_service_unavailable (%s)", exc)
-        return VerificationResult(False, "anti_spoof_service_unavailable")
+    liveness_score: float | None = None
+    if require_enrollment:
+        try:
+            liveness_score = bona_fide_score(pcm, anti_spoof_model_path)
+        except AntiSpoofUnavailable as exc:
+            logger.warning("Biometric rejected: anti_spoof_service_unavailable (%s)", exc)
+            return VerificationResult(False, "anti_spoof_service_unavailable")
 
-    if liveness_score < anti_spoof_threshold:
-        logger.warning(
-            "Biometric rejected: presentation_attack_suspected (liveness=%.4f < %.4f)",
-            liveness_score,
-            anti_spoof_threshold,
-        )
-        return VerificationResult(False, "presentation_attack_suspected", liveness_score)
+        if liveness_score < anti_spoof_threshold:
+            logger.warning(
+                "Biometric rejected: presentation_attack_suspected (liveness=%.4f < %.4f)",
+                liveness_score,
+                anti_spoof_threshold,
+            )
+            return VerificationResult(False, "presentation_attack_suspected", liveness_score)
 
     with db_factory() as db:
-        enrollments = db.execute(select(VoiceEnrollment)).scalars().all()
+        query = select(VoiceEnrollment)
+        if owner_user_id is not None:
+            query = query.where(VoiceEnrollment.user_id == owner_user_id)
+        enrollments = db.execute(query).scalars().all()
         candidates = [(row.user_id, row.encrypted_embedding) for row in enrollments]
     if not candidates:
         logger.warning("Biometric rejected: no_voice_enrollment")
@@ -229,11 +233,11 @@ def verify_command_audio(
         return VerificationResult(False, "speaker_not_verified", best_score)
 
     logger.info(
-        "Biometric accepted: user=%s similarity=%.4f threshold=%.4f liveness=%.4f duration=%.2fs",
+        "Biometric accepted: user=%s similarity=%.4f threshold=%.4f liveness=%s duration=%.2fs",
         best_user,
         best_score,
         threshold,
-        liveness_score,
+        "disabled" if liveness_score is None else f"{liveness_score:.4f}",
         duration,
     )
     return VerificationResult(True, "verified", best_score, best_user)

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <new>
 #include <string>
 
 #include "audio_i2s.h"
@@ -14,10 +15,13 @@
 #include "device_display.h"
 #include "device_games.h"
 #include "device_schedule.h"
+#include "device_storage.h"
+#include "device_voice.h"
 #include "esp_app_desc.h"
 #include "esp_check.h"
 #include "esp_crt_bundle.h"
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
@@ -53,11 +57,12 @@ namespace
     constexpr size_t AUDIO_HEADER_SIZE = 25;
     constexpr size_t MAX_AUDIO_FRAME_SAMPLES = HardwareConfig::Audio::CAPTURE_SAMPLES * 4;
     constexpr size_t MAX_PACKET_SIZE = AUDIO_HEADER_SIZE + MAX_AUDIO_FRAME_SAMPLES * sizeof(int16_t);
-    constexpr uint32_t AUDIO_UPLINK_STACK_BYTES = 16 * 1024;
+    constexpr uint32_t AUDIO_UPLINK_STACK_BYTES = 7 * 1024;
     constexpr size_t CONTROL_BUFFER_SIZE = 2048;
     constexpr size_t REPLAY_WINDOW_SIZE = 8;
     constexpr size_t OTA_CHUNK_SIZE = 2048;
     constexpr size_t OTA_MAX_IMAGE_SIZE = 6 * 1024 * 1024;
+    constexpr size_t MAX_MEMORY_SNAPSHOT_SIZE = 256 * 1024;
     constexpr TickType_t AUDIO_SEND_TIMEOUT = pdMS_TO_TICKS(3000);
     constexpr char SETUP_AP_PASSWORD[] = "BuddySetup-ESP32S3";
 
@@ -83,6 +88,14 @@ namespace
         size_t length = 0;
         bool valid = false;
         std::array<uint8_t, MAX_PACKET_SIZE> bytes{};
+    };
+
+    struct AudioUplinkBuffers
+    {
+        AudioI2S::PcmBlock block{};
+        AudioI2S::PcmBlock next_block{};
+        std::array<int16_t, MAX_AUDIO_FRAME_SAMPLES> samples{};
+        std::array<uint8_t, MAX_PACKET_SIZE> packet{};
     };
 
     struct DeviceConfig
@@ -124,6 +137,8 @@ namespace
     std::array<ReplayFrame, REPLAY_WINDOW_SIZE> replay_window{};
     QueueHandle_t replay_requests = nullptr;
     QueueHandle_t ota_requests = nullptr;
+    SemaphoreHandle_t ota_task_mutex = nullptr;
+    TaskHandle_t ota_task_handle = nullptr;
     SemaphoreHandle_t websocket_send_mutex = nullptr;
     portMUX_TYPE replay_lock = portMUX_INITIALIZER_UNLOCKED;
     int brightness_percent = 50;
@@ -732,6 +747,17 @@ namespace
             {
                 send_ota_update(update);
             }
+            if (xSemaphoreTake(ota_task_mutex, portMAX_DELAY) == pdTRUE)
+            {
+                if (uxQueueMessagesWaiting(ota_requests) == 0)
+                {
+                    ota_task_handle = nullptr;
+                    xSemaphoreGive(ota_task_mutex);
+                    vTaskDelete(nullptr);
+                    return;
+                }
+                xSemaphoreGive(ota_task_mutex);
+            }
         }
     }
 
@@ -760,7 +786,29 @@ namespace
                 return false;
         }
         update.size_bytes = static_cast<uint32_t>(size->valuedouble);
-        return xQueueSend(ota_requests, &update, 0) == pdTRUE;
+        if (ota_requests == nullptr || ota_task_mutex == nullptr ||
+            xSemaphoreTake(ota_task_mutex, pdMS_TO_TICKS(100)) != pdTRUE)
+        {
+            return false;
+        }
+        bool queued = xQueueSend(ota_requests, &update, 0) == pdTRUE;
+        if (queued && ota_task_handle == nullptr)
+        {
+            const BaseType_t task_result = xTaskCreate(
+                ota_task, "ota_update", 10240, nullptr, configMAX_PRIORITIES - 6, &ota_task_handle);
+            if (task_result != pdPASS)
+            {
+                OtaRequest discarded{};
+                xQueueReceive(ota_requests, &discarded, 0);
+                ota_task_handle = nullptr;
+                ESP_LOGE(TAG, "Cannot start OTA worker: free internal heap=%u, largest block=%u",
+                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+                queued = false;
+            }
+        }
+        xSemaphoreGive(ota_task_mutex);
+        return queued;
     }
 
     esp_err_t apply_brightness(int percent)
@@ -1512,6 +1560,7 @@ o.textContent=await r.text();}
         if (capabilities != nullptr)
         {
             cJSON_AddItemToArray(capabilities, cJSON_CreateString("local_schedule"));
+            cJSON_AddItemToArray(capabilities, cJSON_CreateString("local_memory"));
             cJSON_AddItemToArray(capabilities, cJSON_CreateString("local_games"));
             cJSON_AddItemToObject(payload, "capabilities", capabilities);
         }
@@ -1843,6 +1892,7 @@ o.textContent=await r.text();}
                 }
                 else if (std::strcmp(type->valuestring, "audio.wake_word") == 0)
                 {
+                    DeviceVoice::refresh_online_session();
                     const esp_err_t result = AudioI2S::queue_sound_effect("wake");
                     if (result != ESP_OK)
                         ESP_LOGW(TAG, "Cannot play wake sound: %s", esp_err_to_name(result));
@@ -1868,6 +1918,39 @@ o.textContent=await r.text();}
                 {
                     DeviceSchedule::sync(cJSON_GetObjectItemCaseSensitive(payload, "items"));
                 }
+                else if (std::strcmp(type->valuestring, "memory.sync") == 0)
+                {
+                    if (!cJSON_IsObject(payload))
+                    {
+                        ESP_LOGE(TAG, "Ignoring malformed backend memory snapshot");
+                    }
+                    else
+                    {
+                        char *snapshot = cJSON_PrintUnformatted(payload);
+                        if (snapshot == nullptr)
+                        {
+                            ESP_LOGE(TAG, "Cannot serialize backend memory snapshot");
+                        }
+                        else
+                        {
+                            const size_t snapshot_size = std::strlen(snapshot);
+                            const esp_err_t result = snapshot_size <= MAX_MEMORY_SNAPSHOT_SIZE
+                                ? DeviceStorage::save_backend_snapshot(snapshot, snapshot_size)
+                                : ESP_ERR_INVALID_SIZE;
+                            if (result != ESP_OK)
+                            {
+                                ESP_LOGE(TAG, "Cannot save backend memory snapshot: %s",
+                                         esp_err_to_name(result));
+                            }
+                            else
+                            {
+                                ESP_LOGI(TAG, "Backend memory snapshot saved (%u bytes)",
+                                         static_cast<unsigned>(snapshot_size));
+                            }
+                            cJSON_free(snapshot);
+                        }
+                    }
+                }
                 else if (std::strcmp(type->valuestring, "device.setup") == 0)
                 {
                     handle_device_setup(payload);
@@ -1881,6 +1964,10 @@ o.textContent=await r.text();}
                     const cJSON *animation = cJSON_GetObjectItemCaseSensitive(payload, "state");
                     if (cJSON_IsString(animation) && animation->valuestring != nullptr)
                     {
+                        if (std::strcmp(animation->valuestring, "listening") == 0)
+                            DeviceVoice::refresh_online_session();
+                        else if (std::strcmp(animation->valuestring, "idle") == 0)
+                            DeviceVoice::end_online_session();
                         const esp_err_t result = DeviceDisplay::set_state(animation->valuestring);
                         if (result != ESP_OK)
                         {
@@ -2009,10 +2096,17 @@ o.textContent=await r.text();}
     void audio_uplink_task(void *)
     {
         auto queue = AudioI2S::capture_queue();
-        AudioI2S::PcmBlock block{};
-        AudioI2S::PcmBlock next_block{};
-        std::array<int16_t, MAX_AUDIO_FRAME_SAMPLES> samples{};
-        std::array<uint8_t, MAX_PACKET_SIZE> packet{};
+        auto *buffer_memory = heap_caps_malloc(
+            sizeof(AudioUplinkBuffers), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (buffer_memory == nullptr)
+        {
+            ESP_LOGE(TAG, "Cannot allocate audio uplink buffers in PSRAM");
+            vTaskDelete(nullptr);
+            return;
+        }
+        auto &buffers = *new (buffer_memory) AudioUplinkBuffers{};
+        ESP_LOGI(TAG, "Audio uplink worker ready; stack high-water mark=%u bytes",
+                 static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
         uint32_t requested_replay = 0;
         while (true)
         {
@@ -2021,9 +2115,9 @@ o.textContent=await r.text();}
             {
                 replay_audio_range(requested_replay);
             }
-            if (xQueueReceive(queue, &block, pdMS_TO_TICKS(250)) != pdTRUE)
+            if (xQueueReceive(queue, &buffers.block, pdMS_TO_TICKS(250)) != pdTRUE)
                 continue;
-            if (!microphone_stream_enabled.load() || websocket == nullptr ||
+            if (!microphone_stream_enabled.load() || !DeviceVoice::should_forward_audio() || websocket == nullptr ||
                 (xEventGroupGetBits(websocket_events) & WEBSOCKET_READY_BIT) == 0)
                 continue;
             if (xQueueReceive(replay_requests, &requested_replay, 0) == pdTRUE)
@@ -2031,48 +2125,50 @@ o.textContent=await r.text();}
                 replay_audio_range(requested_replay);
                 continue;
             }
-            if (block.sample_count == 0 || block.sample_count > HardwareConfig::Audio::CAPTURE_SAMPLES)
+            if (buffers.block.sample_count == 0 ||
+                buffers.block.sample_count > HardwareConfig::Audio::CAPTURE_SAMPLES)
                 continue;
-            size_t sample_count = block.sample_count;
-            std::memcpy(samples.data(), block.samples, sample_count * sizeof(int16_t));
+            size_t sample_count = buffers.block.sample_count;
+            std::memcpy(buffers.samples.data(), buffers.block.samples, sample_count * sizeof(int16_t));
             for (int merged = 1; merged < 4; ++merged)
             {
-                if (xQueueReceive(queue, &next_block, merged == 1 ? pdMS_TO_TICKS(40) : 0) != pdTRUE)
+                if (xQueueReceive(queue, &buffers.next_block,
+                                  merged == 1 ? pdMS_TO_TICKS(40) : 0) != pdTRUE)
                     break;
-                if (next_block.sample_count == 0 ||
-                    next_block.sample_count > HardwareConfig::Audio::CAPTURE_SAMPLES ||
-                    sample_count + next_block.sample_count > samples.size())
+                if (buffers.next_block.sample_count == 0 ||
+                    buffers.next_block.sample_count > HardwareConfig::Audio::CAPTURE_SAMPLES ||
+                    sample_count + buffers.next_block.sample_count > buffers.samples.size())
                     break;
                 std::memcpy(
-                    samples.data() + sample_count,
-                    next_block.samples,
-                    next_block.sample_count * sizeof(int16_t));
-                sample_count += next_block.sample_count;
+                    buffers.samples.data() + sample_count,
+                    buffers.next_block.samples,
+                    buffers.next_block.sample_count * sizeof(int16_t));
+                sample_count += buffers.next_block.sample_count;
             }
             const size_t pcm_bytes = sample_count * sizeof(int16_t);
-            if (AUDIO_HEADER_SIZE + pcm_bytes > packet.size())
+            if (AUDIO_HEADER_SIZE + pcm_bytes > buffers.packet.size())
                 continue;
-            std::memcpy(packet.data(), "EAIA", 4);
-            packet[4] = 1;
+            std::memcpy(buffers.packet.data(), "EAIA", 4);
+            buffers.packet[4] = 1;
             const uint32_t sequence = next_audio_sequence.fetch_add(1);
-            put_be32(packet.data() + 5, sequence);
-            put_be64(packet.data() + 9, static_cast<uint64_t>(esp_timer_get_time()));
-            put_be32(packet.data() + 17, HardwareConfig::Audio::SAMPLE_RATE);
-            put_be16(packet.data() + 21, static_cast<uint16_t>(sample_count));
-            packet[23] = HardwareConfig::Audio::CHANNELS;
-            packet[24] = 1;
-            std::memcpy(packet.data() + AUDIO_HEADER_SIZE, samples.data(), pcm_bytes);
+            put_be32(buffers.packet.data() + 5, sequence);
+            put_be64(buffers.packet.data() + 9, static_cast<uint64_t>(esp_timer_get_time()));
+            put_be32(buffers.packet.data() + 17, HardwareConfig::Audio::SAMPLE_RATE);
+            put_be16(buffers.packet.data() + 21, static_cast<uint16_t>(sample_count));
+            buffers.packet[23] = HardwareConfig::Audio::CHANNELS;
+            buffers.packet[24] = 1;
+            std::memcpy(buffers.packet.data() + AUDIO_HEADER_SIZE, buffers.samples.data(), pcm_bytes);
             const size_t packet_length = AUDIO_HEADER_SIZE + pcm_bytes;
             portENTER_CRITICAL(&replay_lock);
             auto &cached = replay_window[sequence % REPLAY_WINDOW_SIZE];
             cached.sequence = sequence;
             cached.length = packet_length;
             cached.valid = true;
-            std::memcpy(cached.bytes.data(), packet.data(), packet_length);
+            std::memcpy(cached.bytes.data(), buffers.packet.data(), packet_length);
             portEXIT_CRITICAL(&replay_lock);
             const int64_t send_started_at = esp_timer_get_time();
             const int sent = send_websocket_binary(
-                packet.data(), static_cast<int>(packet_length), AUDIO_SEND_TIMEOUT);
+                buffers.packet.data(), static_cast<int>(packet_length), AUDIO_SEND_TIMEOUT);
             if (sent != static_cast<int>(packet_length))
             {
                 const int64_t elapsed_ms = (esp_timer_get_time() - send_started_at) / 1000;
@@ -2096,18 +2192,21 @@ o.textContent=await r.text();}
 
     void network_task(void *)
     {
-        wifi_events = xEventGroupCreate();
-        if (wifi_events == nullptr)
-        {
-            ESP_LOGE(TAG, "Cannot allocate Wi-Fi state");
-            vTaskDelete(nullptr);
-            return;
-        }
         esp_netif_create_default_wifi_ap();
         if (station_configured)
             esp_netif_create_default_wifi_sta();
         wifi_init_config_t init_config = WIFI_INIT_CONFIG_DEFAULT();
-        ESP_ERROR_CHECK(esp_wifi_init(&init_config));
+        init_config.static_rx_buf_num = 8;
+        const esp_err_t wifi_init_result = esp_wifi_init(&init_config);
+        if (wifi_init_result != ESP_OK)
+        {
+            ESP_LOGE(TAG, "Cannot initialize Wi-Fi: %s; free internal heap=%u, largest block=%u",
+                     esp_err_to_name(wifi_init_result),
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                     static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+            vTaskDelete(nullptr);
+            return;
+        }
         ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, nullptr));
         if (station_configured)
         {
@@ -2124,18 +2223,20 @@ o.textContent=await r.text();}
             replay_requests = xQueueCreate(1, sizeof(uint32_t));
             websocket_send_mutex = xSemaphoreCreateMutex();
             ota_requests = xQueueCreate(1, sizeof(OtaRequest));
+            ota_task_mutex = xSemaphoreCreateMutex();
             if (websocket_events == nullptr || replay_requests == nullptr ||
-                websocket_send_mutex == nullptr || ota_requests == nullptr)
+                websocket_send_mutex == nullptr || ota_requests == nullptr || ota_task_mutex == nullptr)
             {
                 ESP_LOGE(TAG, "Cannot allocate WebSocket, replay, or OTA state");
                 vTaskDelete(nullptr);
                 return;
             }
             if (xTaskCreate(audio_uplink_task, "audio_uplink", AUDIO_UPLINK_STACK_BYTES, nullptr,
-                            configMAX_PRIORITIES - 4, nullptr) != pdPASS ||
-                xTaskCreate(ota_task, "ota_update", 10240, nullptr, configMAX_PRIORITIES - 6, nullptr) != pdPASS)
+                            configMAX_PRIORITIES - 4, nullptr) != pdPASS)
             {
-                ESP_LOGE(TAG, "Cannot create audio or OTA task");
+                ESP_LOGE(TAG, "Cannot create audio uplink task: free internal heap=%u, largest block=%u",
+                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
                 vTaskDelete(nullptr);
                 return;
             }
@@ -2164,6 +2265,11 @@ o.textContent=await r.text();}
             const char *setup_items[] = {ssid_line, password_line, "Open 192.168.4.1"};
             DeviceDisplay::set_dashboard("notifications", "SETUP MODE", "Join Wi-Fi, open page",
                                          setup_items, 3, 0, 0, 0, 0, 0, nullptr);
+            const esp_err_t schedule_result = DeviceSchedule::start(report_schedule_fired);
+            if (schedule_result != ESP_OK)
+            {
+                ESP_LOGE(TAG, "Cannot start local scheduler: %s", esp_err_to_name(schedule_result));
+            }
             if (portal_session)
             {
                 vTaskDelay(pdMS_TO_TICKS(PORTAL_SESSION_TIMEOUT_MS));
@@ -2193,6 +2299,11 @@ o.textContent=await r.text();}
             ESP_ERROR_CHECK(start_provisioning_portal());
             ESP_LOGI(TAG, "Setup access point started after station timeout; SSID: %s; dashboard: http://192.168.4.1/",
                      setup_ssid);
+        }
+        const esp_err_t schedule_result = DeviceSchedule::start(report_schedule_fired);
+        if (schedule_result != ESP_OK)
+        {
+            ESP_LOGE(TAG, "Cannot start local scheduler: %s", esp_err_to_name(schedule_result));
         }
 
         {
@@ -2357,6 +2468,46 @@ o.textContent=await r.text();}
 namespace DeviceNetwork
 {
 
+    esp_err_t request_memory_sync()
+    {
+        if (websocket == nullptr || !esp_websocket_client_is_connected(websocket))
+            return ESP_ERR_INVALID_STATE;
+        cJSON *root = cJSON_CreateObject();
+        cJSON *payload = cJSON_CreateObject();
+        if (root == nullptr || payload == nullptr)
+        {
+            cJSON_Delete(root);
+            cJSON_Delete(payload);
+            return ESP_ERR_NO_MEM;
+        }
+        char device_id[65]{};
+        if (xSemaphoreTake(config_mutex, pdMS_TO_TICKS(100)) != pdTRUE)
+        {
+            cJSON_Delete(root);
+            cJSON_Delete(payload);
+            return ESP_ERR_TIMEOUT;
+        }
+        std::strncpy(device_id, config.device_id.data(), sizeof(device_id) - 1);
+        xSemaphoreGive(config_mutex);
+
+        char message_id[48]{};
+        std::snprintf(message_id, sizeof(message_id), "memory-request-%lld",
+                      static_cast<long long>(esp_timer_get_time()));
+        cJSON_AddNumberToObject(root, "protocol_version", 1);
+        cJSON_AddStringToObject(root, "message_id", message_id);
+        cJSON_AddStringToObject(root, "device_id", device_id);
+        cJSON_AddStringToObject(root, "timestamp", "1970-01-01T00:00:00Z");
+        cJSON_AddStringToObject(root, "type", "memory.request");
+        cJSON_AddItemToObject(root, "payload", payload);
+        char *encoded = cJSON_PrintUnformatted(root);
+        cJSON_Delete(root);
+        if (encoded == nullptr) return ESP_ERR_NO_MEM;
+        const int sent = send_websocket_text(
+            encoded, static_cast<int>(std::strlen(encoded)), pdMS_TO_TICKS(1000));
+        cJSON_free(encoded);
+        return sent >= 0 ? ESP_OK : ESP_FAIL;
+    }
+
     bool camera_endpoint(char *url, size_t url_capacity, char *authorization, size_t authorization_capacity)
     {
         DeviceConfig current_config{};
@@ -2441,7 +2592,6 @@ namespace DeviceNetwork
                 nvs_close(flag_handle);
             }
         }
-        ESP_RETURN_ON_ERROR(DeviceSchedule::start(report_schedule_fired), TAG, "Cannot start local scheduler");
         if (!station_configured)
         {
             ESP_LOGW(TAG, "No supported backend configured; station mode is disabled until setup");
@@ -2449,11 +2599,29 @@ namespace DeviceNetwork
             if (result != ESP_OK)
                 return result;
         }
-        if (xTaskCreate(network_task, "device_network", 8192, nullptr, configMAX_PRIORITIES - 5, nullptr) != pdPASS)
+        wifi_events = xEventGroupCreate();
+        if (wifi_events == nullptr)
         {
             return ESP_ERR_NO_MEM;
         }
+        if (xTaskCreate(network_task, "device_network", 8192, nullptr, configMAX_PRIORITIES - 5, nullptr) != pdPASS)
+        {
+            vEventGroupDelete(wifi_events);
+            wifi_events = nullptr;
+            return ESP_ERR_NO_MEM;
+        }
         return ESP_OK;
+    }
+
+    esp_err_t wait_until_connected(uint32_t timeout_ms)
+    {
+        if (!station_configured || wifi_events == nullptr)
+        {
+            return ESP_ERR_INVALID_STATE;
+        }
+        const EventBits_t bits = xEventGroupWaitBits(
+            wifi_events, CONNECTED_BIT, pdFALSE, pdTRUE, pdMS_TO_TICKS(timeout_ms));
+        return (bits & CONNECTED_BIT) != 0 ? ESP_OK : ESP_ERR_TIMEOUT;
     }
 
 }

@@ -147,12 +147,15 @@ def test_local_ollama_and_mem0_with_encrypted_facts(tmp_path, monkeypatch):
             factory, settings, "alice", "remember that my cat is named Pip", verified=True)
         assert "saved" in private_memory.route(
             factory, settings, "bob", "remember that my cat is named Spot", verified=True)
+        question = "Have I told you what my cat is called?"
+        assert private_memory.route(factory, settings, "alice", question, verified=True) == (
+            "I couldn't find that in your private facts.")
         result = asyncio.run(private_memory.semantic_recall(
-            factory, settings, "alice", "What is my pet called?", verified=True))
+            factory, settings, "alice", question, verified=True))
         assert result == "You told me: my cat is named Pip"
         assert "deleted" in private_memory.route(factory, settings, "alice", "forget everything", verified=True)
         result = asyncio.run(private_memory.semantic_recall(
-            factory, settings, "alice", "What is my pet called?", verified=True))
+            factory, settings, "alice", question, verified=True))
         assert "couldn't find" in result
     finally:
         engine.dispose()
