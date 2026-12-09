@@ -12,3 +12,9 @@ websockets>=13,<16
 pytest>=8.0,<9
 httpx>=0.27,<1
 redis>=5,<7
+-r requirements-vision.txt
+-r requirements-gestures.txt
+-r requirements-local-whisper.txt
+-r requirements-mem0.txt
+-r requirements-voice.txt
+# -r requirements-wakeword.txt

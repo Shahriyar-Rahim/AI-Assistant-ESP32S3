@@ -27,6 +27,7 @@ from app.api.news import router as news_router
 from app.api.brain import router as brain_router
 from app.api.weather import router as weather_router
 from app.api.monitoring import router as monitoring_router
+from app.api.miner import router as miner_router
 from app.api.display import router as display_router
 from app.api.ota import router as ota_router
 from app.api.alert_rules import router as alert_rules_router
@@ -234,6 +235,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(audit_router, prefix="/api/v1")
     application.include_router(devices_router, prefix="/api/v1")
     application.include_router(monitoring_router, prefix="/api/v1")
+    application.include_router(miner_router, prefix="/api/v1")
     application.include_router(display_router, prefix="/api/v1")
     application.include_router(ota_router, prefix="/api/v1")
     application.include_router(alert_rules_router, prefix="/api/v1")

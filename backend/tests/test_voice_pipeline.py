@@ -93,13 +93,28 @@ def test_owner_matched_voice_command_reaches_action_and_synchronized_tts(tmp_pat
     assert websocket.binary_messages == [bytes(640)]
 
 
-def test_missing_owner_profile_prompts_once_and_does_not_transcribe(tmp_path: Path, monkeypatch) -> None:
+def test_missing_owner_profile_can_start_spoken_training(tmp_path: Path, monkeypatch) -> None:
+    from cryptography.fernet import Fernet
+
     spoken: list[str] = []
+
+    async def transcribe(*_args):
+        return "Hey, let's train you to learn my voice", {
+            "provider": "test",
+            "model": "fixture",
+            "language": "en",
+        }
 
     async def speak(_application, _websocket, _device_id, text):
         spoken.append(text)
 
+    def verification_must_not_run(*_args, **_kwargs):
+        raise AssertionError("voice training must be reachable before activation")
+
+    monkeypatch.setenv("VOICE_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    monkeypatch.setattr(orchestrator, "_transcribe", transcribe)
     monkeypatch.setattr(orchestrator, "_speak", speak)
+    monkeypatch.setattr(orchestrator, "verify_command_audio", verification_must_not_run)
     application = create_app(replace(_settings(tmp_path), biometric_mode="enforce"))
     websocket = RecordingWebSocket()
     pcm = struct.pack("<32000h", *([1000] * 32_000))
@@ -108,13 +123,51 @@ def test_missing_owner_profile_prompts_once_and_does_not_transcribe(tmp_path: Pa
         asyncio.run(orchestrator.process_command_audio(
             application, websocket, f"voice-device-{tmp_path.name}", pcm,
         ))
+        with application.state.db_factory() as db:
+            owner = db.query(User).filter(User.username == "admin").one()
+            enrollment = db.get(VoiceEnrollment, owner.id)
+            assert enrollment is not None
+            from app.services.biometric.speaker import voice_profile_status
+            status = voice_profile_status(enrollment.encrypted_embedding)
+
+    assert len(spoken) == 1
+    assert "training is on" in spoken[0]
+    assert status["training"] and not status["active"]
+    assert status["sample_count"] == 0
+    assert not any(message["type"] == "biometric.result" for message in websocket.messages)
+
+
+def test_inactive_recognition_does_not_run_regular_voice_actions(tmp_path: Path, monkeypatch) -> None:
+    spoken: list[str] = []
+
+    async def transcribe(*_args):
+        return "remember that my door code is 1234", {
+            "provider": "test",
+            "model": "fixture",
+            "language": "en",
+        }
+
+    async def speak(_application, _websocket, _device_id, text):
+        spoken.append(text)
+
+    def action_must_not_run(*_args, **_kwargs):
+        raise AssertionError("ordinary actions must wait until voice recognition is activated")
+
+    monkeypatch.setattr(orchestrator, "_transcribe", transcribe)
+    monkeypatch.setattr(orchestrator, "_speak", speak)
+    monkeypatch.setattr(orchestrator, "_resolve", action_must_not_run)
+    application = create_app(_settings(tmp_path))
+    websocket = RecordingWebSocket()
+    pcm = struct.pack("<32000h", *([1000] * 32_000))
+
+    with TestClient(application):
         asyncio.run(orchestrator.process_command_audio(
-            application, websocket, f"voice-device-{tmp_path.name}", pcm,
+            application, websocket, "inactive-voice-device", pcm,
         ))
 
     assert len(spoken) == 1
-    assert "dashboard" in spoken[0]
-    assert "audio.transcription" not in [message["type"] for message in websocket.messages]
+    assert "recognition is off" in spoken[0]
+    assert not any(message["type"] == "audio.transcription" for message in websocket.messages)
 
 
 def test_owner_filter_compares_only_primary_admin_embedding(tmp_path: Path, monkeypatch) -> None:

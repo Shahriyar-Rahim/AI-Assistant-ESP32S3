@@ -89,6 +89,35 @@ def test_tft_layout_bounds_and_pagination(tmp_path: Path) -> None:
     subprocess.run([str(executable)], check=True)
 
 
+def test_miner_display_shows_all_metrics_and_rotates_long_values() -> None:
+    miner = (ROOT / "main" / "device_miner.cpp").read_text()
+    display = (ROOT / "main" / "device_display.cpp").read_text()
+    network = (ROOT / "main" / "device_network.cpp").read_text()
+    network_header = (ROOT / "include" / "device_network.h").read_text()
+    assert 'char items[10][128]' in miner
+    assert 'item_ptrs, 10,' in miner
+    for metric in (
+        '"Status: %s"',
+        '"Pool: %s:%u"',
+        '"Rate: %.3g kH/s"',
+        '"Total hashes: %llu"',
+        '"Best share: %.4g"',
+        '"Shares A/R/S: %llu/%llu/%llu"',
+        '"Net target hits: %llu"',
+        '"Queued events: %u"',
+        '"Device IP: %s"',
+        '"URL: http://%s:%u/miner"',
+    ):
+        assert metric in miner
+    assert '"PIN: %s"' in miner
+    assert "bool get_station_ip(char* address, size_t address_capacity);" in network_header
+    assert 'bool get_station_ip(char *address, size_t address_capacity)' in network
+    assert 'MINER_TEXT_WINDOW = 18' in display
+    assert 'MINER_PAGE_FRAMES = 120' in display
+    assert '"Items %u-%u/%u"' in display
+    assert "display_model.animation_frame % 5 == 0" in display
+
+
 def test_face_dashboard_lifecycle_and_tick_wrap(tmp_path: Path) -> None:
     source = tmp_path / "lifecycle_test.cpp"
     source.write_text(

@@ -18,6 +18,8 @@ from app.services.biometric.speaker import (
     MODEL_NAME,
     compare_voice,
     create_enrollment,
+    merge_enrollment_profiles,
+    voice_profile_status,
 )
 from app.services.audio.verification import (
     LAST_DEVICE_WAV,
@@ -105,7 +107,7 @@ def _save_enrollment(
     encrypted: str,
     source: str,
     extra_meta: dict[str, object] | None = None,
-) -> None:
+) -> dict[str, int | bool]:
     with request.app.state.db_factory() as db:
         enrollment = db.get(VoiceEnrollment, user.id)
         if enrollment is None:
@@ -116,8 +118,12 @@ def _save_enrollment(
             )
             db.add(enrollment)
         else:
-            enrollment.encrypted_embedding = encrypted
+            enrollment.encrypted_embedding = merge_enrollment_profiles(
+                enrollment.encrypted_embedding,
+                encrypted,
+            )
             enrollment.model_name = MODEL_NAME
+            encrypted = enrollment.encrypted_embedding
         db.add(AuditLog(
             event_type="biometric.enrollment",
             source=source,
@@ -131,6 +137,8 @@ def _save_enrollment(
             },
         ))
         db.commit()
+        stored_profile = enrollment.encrypted_embedding
+    return voice_profile_status(stored_profile)
 
 
 @router.get("/biometric/status")
@@ -140,8 +148,20 @@ def enrollment_status(request: Request, user: User = Depends(require_user)) -> d
         ready_devices = [
             dev_id for dev_id in list(LAST_DEVICE_WAV.keys()) if get_cached_device_wav(dev_id) is not None
         ]
+        profile_status = voice_profile_status(enrollment.encrypted_embedding) if enrollment else {
+            "active": False,
+            "training": False,
+            "sample_count": 0,
+            "training_days": 0,
+            "days_remaining": 7,
+        }
         return {
             "enrolled": enrollment is not None,
+            "recognition_active": profile_status["active"],
+            "training": profile_status["training"],
+            "sample_count": profile_status["sample_count"],
+            "training_days": profile_status["training_days"],
+            "training_days_required": 7,
             "model": enrollment.model_name if enrollment else None,
             "created_at": enrollment.created_at.isoformat() if enrollment else None,
             "threshold": request.app.state.settings.biometric_threshold,
@@ -163,10 +183,14 @@ async def enroll_voice(
         raise HTTPException(422, str(exc)) from exc
     except BiometricUnavailable as exc:
         raise HTTPException(503, str(exc)) from exc
-    _save_enrollment(request, user, encrypted, source="dashboard")
+    profile_status = _save_enrollment(request, user, encrypted, source="dashboard")
     return {
         "enrolled": True,
         "model": MODEL_NAME,
+        "recognition_active": profile_status["active"],
+        "training": profile_status["training"],
+        "sample_count": profile_status["sample_count"],
+        "training_days": profile_status["training_days"],
         "audio_persisted": False,
         "anti_spoofing": _anti_spoof_state(request),
     }
@@ -190,10 +214,16 @@ def enroll_from_device(
         raise HTTPException(422, str(exc)) from exc
     except BiometricUnavailable as exc:
         raise HTTPException(503, str(exc)) from exc
-    _save_enrollment(request, user, encrypted, source="device", extra_meta={"device_id": device_id})
+    profile_status = _save_enrollment(
+        request, user, encrypted, source="device", extra_meta={"device_id": device_id},
+    )
     return {
         "enrolled": True,
         "model": MODEL_NAME,
+        "recognition_active": profile_status["active"],
+        "training": profile_status["training"],
+        "sample_count": profile_status["sample_count"],
+        "training_days": profile_status["training_days"],
         "source_device": device_id,
         "audio_persisted": False,
         "anti_spoofing": _anti_spoof_state(request),
@@ -222,10 +252,16 @@ def finish_record_from_device(
         raise HTTPException(422, str(exc)) from exc
     except BiometricUnavailable as exc:
         raise HTTPException(503, str(exc)) from exc
-    _save_enrollment(request, user, encrypted, source="device_recording", extra_meta={"device_id": device_id})
+    profile_status = _save_enrollment(
+        request, user, encrypted, source="device_recording", extra_meta={"device_id": device_id},
+    )
     return {
         "enrolled": True,
         "model": MODEL_NAME,
+        "recognition_active": profile_status["active"],
+        "training": profile_status["training"],
+        "sample_count": profile_status["sample_count"],
+        "training_days": profile_status["training_days"],
         "source_device": device_id,
         "audio_persisted": False,
         "anti_spoofing": _anti_spoof_state(request),

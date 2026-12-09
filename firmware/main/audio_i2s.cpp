@@ -24,7 +24,10 @@ std::atomic_bool capture_enabled{true};
 std::atomic_bool local_capture_enabled{false};
 std::atomic_bool playback_is_active{false};
 std::atomic_bool startup_sound_active{false};
+std::atomic_bool playback_pause_requested{false};
+std::atomic_bool playback_quiesced{false};
 std::atomic<unsigned> playback_volume{100};
+TaskHandle_t playback_task_handle = nullptr;
 constexpr UBaseType_t CAPTURE_QUEUE_BLOCKS = 100;
 constexpr UBaseType_t PLAYBACK_QUEUE_BLOCKS = 250;
 constexpr TickType_t AMPLIFIER_IDLE_TIMEOUT = pdMS_TO_TICKS(600);
@@ -146,6 +149,21 @@ void playback_task(void*) {
     AudioI2S::PcmBlock block{};
     bool amplifier_enabled = false;
     while (true) {
+        if (playback_pause_requested.load()) {
+            if (amplifier_enabled) {
+                const esp_err_t mute_result = set_amplifier_enabled(false);
+                if (mute_result != ESP_OK) {
+                    ESP_LOGE(TAG, "Cannot mute amplifier before pausing playback: %s",
+                             esp_err_to_name(mute_result));
+                }
+                amplifier_enabled = false;
+            }
+            playback_is_active.store(false);
+            playback_quiesced.store(true);
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            playback_quiesced.store(false);
+            continue;
+        }
         if (xQueueReceive(playback_queue, &block, AMPLIFIER_IDLE_TIMEOUT) != pdTRUE) {
             playback_is_active.store(false);
             if (amplifier_enabled && !startup_sound_active.load()) {
@@ -286,7 +304,12 @@ esp_err_t initialize() {
                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
-    if (xTaskCreate(playback_task, "speaker_playback", 4096, nullptr, configMAX_PRIORITIES - 3, nullptr) != pdPASS) {
+    playback_pause_requested.store(false);
+    playback_quiesced.store(false);
+    if (xTaskCreateWithCaps(playback_task, "speaker_playback", 4096, nullptr,
+                            configMAX_PRIORITIES - 3, &playback_task_handle,
+                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+        playback_task_handle = nullptr;
         return ESP_ERR_NO_MEM;
     }
     ESP_LOGI(TAG, "Independent microphone (I2S0) and amplifier (I2S1) started");
@@ -450,6 +473,39 @@ esp_err_t set_capture_enabled(bool enabled) {
     const esp_err_t result = enabled ? i2s_channel_enable(rx_channel) : i2s_channel_disable(rx_channel);
     if (result == ESP_OK) capture_enabled.store(enabled);
     return result;
+}
+
+esp_err_t pause_playback() {
+    if (playback_task_handle == nullptr) return ESP_OK;
+    playback_pause_requested.store(true);
+    const TickType_t started = xTaskGetTickCount();
+    while (!playback_quiesced.load()) {
+        if (xTaskGetTickCount() - started >= pdMS_TO_TICKS(1500)) {
+            playback_pause_requested.store(false);
+            xTaskNotifyGive(playback_task_handle);
+            return ESP_ERR_TIMEOUT;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    vTaskDeleteWithCaps(playback_task_handle);
+    playback_task_handle = nullptr;
+    playback_quiesced.store(false);
+    if (playback_queue != nullptr) xQueueReset(playback_queue);
+    return ESP_OK;
+}
+
+esp_err_t resume_playback() {
+    if (playback_task_handle != nullptr) return ESP_OK;
+    playback_pause_requested.store(false);
+    playback_quiesced.store(false);
+    if (xTaskCreateWithCaps(playback_task, "speaker_playback", 4096, nullptr,
+                            configMAX_PRIORITIES - 3, &playback_task_handle,
+                            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS) {
+        playback_task_handle = nullptr;
+        playback_pause_requested.store(true);
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
 }
 
 esp_err_t set_local_capture_enabled(bool enabled) {

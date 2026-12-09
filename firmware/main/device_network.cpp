@@ -14,6 +14,7 @@
 #include "cJSON.h"
 #include "device_display.h"
 #include "device_games.h"
+#include "device_miner.h"
 #include "device_schedule.h"
 #include "device_storage.h"
 #include "device_voice.h"
@@ -38,6 +39,7 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "hardware_config.h"
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
@@ -53,11 +55,14 @@ namespace
     constexpr EventBits_t CONNECTED_BIT = BIT0;
     constexpr EventBits_t START_AP_BIT = BIT1;
     constexpr EventBits_t WEBSOCKET_READY_BIT = BIT2;
+    constexpr EventBits_t AUDIO_PAUSE_REQUEST_BIT = BIT3;
+    constexpr EventBits_t AUDIO_PAUSED_BIT = BIT4;
+    constexpr EventBits_t AUDIO_RESUME_REQUEST_BIT = BIT5;
 
     constexpr size_t AUDIO_HEADER_SIZE = 25;
     constexpr size_t MAX_AUDIO_FRAME_SAMPLES = HardwareConfig::Audio::CAPTURE_SAMPLES * 4;
     constexpr size_t MAX_PACKET_SIZE = AUDIO_HEADER_SIZE + MAX_AUDIO_FRAME_SAMPLES * sizeof(int16_t);
-    constexpr uint32_t AUDIO_UPLINK_STACK_BYTES = 7 * 1024;
+    constexpr uint32_t AUDIO_UPLINK_STACK_BYTES = 5120;
     constexpr size_t CONTROL_BUFFER_SIZE = 2048;
     constexpr size_t REPLAY_WINDOW_SIZE = 8;
     constexpr size_t OTA_CHUNK_SIZE = 2048;
@@ -65,6 +70,9 @@ namespace
     constexpr size_t MAX_MEMORY_SNAPSHOT_SIZE = 256 * 1024;
     constexpr TickType_t AUDIO_SEND_TIMEOUT = pdMS_TO_TICKS(3000);
     constexpr char SETUP_AP_PASSWORD[] = "BuddySetup-ESP32S3";
+    constexpr TickType_t WS_RETRY_BACKOFF = pdMS_TO_TICKS(5000);
+    constexpr size_t MIN_WS_FREE_INTERNAL_BYTES = 10 * 1024;
+    constexpr size_t MIN_WS_LARGEST_BLOCK_BYTES = 6144;
 
     constexpr int MAX_WIFI_RETRIES = 5;
     int wifi_retry_count = 0;
@@ -133,12 +141,16 @@ namespace
     alignas(int16_t) char control_buffer[CONTROL_BUFFER_SIZE];
     size_t control_buffer_used = 0;
     std::atomic_bool microphone_stream_enabled{true};
+    std::atomic_bool audio_streaming_paused{false};
+    std::atomic_bool audio_uplink_quiesced{false};
+    AudioUplinkBuffers *audio_uplink_buffers = nullptr;
     std::atomic<uint32_t> next_audio_sequence{0};
     std::array<ReplayFrame, REPLAY_WINDOW_SIZE> replay_window{};
     QueueHandle_t replay_requests = nullptr;
     QueueHandle_t ota_requests = nullptr;
     SemaphoreHandle_t ota_task_mutex = nullptr;
     TaskHandle_t ota_task_handle = nullptr;
+    TaskHandle_t audio_uplink_task_handle = nullptr;
     SemaphoreHandle_t websocket_send_mutex = nullptr;
     portMUX_TYPE replay_lock = portMUX_INITIALIZER_UNLOCKED;
     int brightness_percent = 50;
@@ -148,6 +160,14 @@ namespace
     bool copy_json_string(const cJSON *object, const char *key, char *target, size_t capacity, bool required);
     bool request_is_from_setup_ap(httpd_req_t *request);
     esp_err_t persist_config(const DeviceConfig &value);
+
+    bool has_enough_internal_ram_for_ws()
+    {
+        const size_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        const size_t largest_block = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+        return free_internal >= MIN_WS_FREE_INTERNAL_BYTES &&
+               largest_block >= MIN_WS_LARGEST_BLOCK_BYTES;
+    }
 
     // Dynamic DNS server resolving all domain queries to 192.168.4.1
     void dns_server_task(void *)
@@ -239,7 +259,8 @@ namespace
     {
         if (dns_task_handle == nullptr)
         {
-            xTaskCreate(dns_server_task, "dns_captive", 3072, nullptr, configMAX_PRIORITIES - 7, &dns_task_handle);
+            xTaskCreate(dns_server_task, "dns_captive", 3072, nullptr,
+                        configMAX_PRIORITIES - 7, &dns_task_handle);
         }
     }
 
@@ -1423,7 +1444,7 @@ o.textContent=await r.text();}
         ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &ap_config), TAG, "Cannot configure setup access point");
 
         httpd_config_t server_config = HTTPD_DEFAULT_CONFIG();
-        server_config.max_uri_handlers = 12; // Expanded to handle all OS detection probes
+        server_config.max_uri_handlers = 12;
         httpd_handle_t server = nullptr;
         ESP_RETURN_ON_ERROR(httpd_start(&server, &server_config), TAG, "Cannot start setup portal");
 
@@ -1431,7 +1452,6 @@ o.textContent=await r.text();}
         httpd_uri_t status = {.uri = "/status", .method = HTTP_GET, .handler = portal_status_fn, .user_ctx = nullptr};
         httpd_uri_t configure = {.uri = "/configure", .method = HTTP_POST, .handler = portal_configure_fn, .user_ctx = nullptr};
 
-        // Captive Portal detection probes for iOS, macOS, Android, Windows, and Linux
         httpd_uri_t ios_probe = {.uri = "/hotspot-detect.html", .method = HTTP_GET, .handler = captive_redirect_handler, .user_ctx = nullptr};
         httpd_uri_t android_probe1 = {.uri = "/generate_204", .method = HTTP_GET, .handler = captive_redirect_handler, .user_ctx = nullptr};
         httpd_uri_t android_probe2 = {.uri = "/gen_204", .method = HTTP_GET, .handler = captive_redirect_handler, .user_ctx = nullptr};
@@ -1442,7 +1462,6 @@ o.textContent=await r.text();}
         ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &status), TAG, "Cannot register portal status");
         ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &configure), TAG, "Cannot register portal configuration");
 
-        // Register captive redirection URIs
         httpd_register_uri_handler(server, &ios_probe);
         httpd_register_uri_handler(server, &android_probe1);
         httpd_register_uri_handler(server, &android_probe2);
@@ -1450,10 +1469,7 @@ o.textContent=await r.text();}
         httpd_register_uri_handler(server, &ncsi_probe);
 
         setup_ap_active = true;
-
-        // Launch captive DNS server on port 53
         start_dns_server();
-
         return ESP_OK;
     }
 
@@ -1461,6 +1477,7 @@ o.textContent=await r.text();}
     {
         if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED)
         {
+            DeviceMiner::wifi_disconnected();
             if (wifi_events != nullptr)
                 xEventGroupClearBits(wifi_events, CONNECTED_BIT);
             const auto *disconnect = static_cast<const wifi_event_sta_disconnected_t *>(event_data);
@@ -1495,6 +1512,7 @@ o.textContent=await r.text();}
         }
         else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP)
         {
+            DeviceMiner::wifi_connected();
             wifi_retry_count = 0;
             if (wifi_events != nullptr)
                 xEventGroupSetBits(wifi_events, CONNECTED_BIT);
@@ -1935,8 +1953,8 @@ o.textContent=await r.text();}
                         {
                             const size_t snapshot_size = std::strlen(snapshot);
                             const esp_err_t result = snapshot_size <= MAX_MEMORY_SNAPSHOT_SIZE
-                                ? DeviceStorage::save_backend_snapshot(snapshot, snapshot_size)
-                                : ESP_ERR_INVALID_SIZE;
+                                                         ? DeviceStorage::save_backend_snapshot(snapshot, snapshot_size)
+                                                         : ESP_ERR_INVALID_SIZE;
                             if (result != ESP_OK)
                             {
                                 ESP_LOGE(TAG, "Cannot save backend memory snapshot: %s",
@@ -2093,23 +2111,22 @@ o.textContent=await r.text();}
         }
     }
 
-    void audio_uplink_task(void *)
+    void audio_uplink_task(void *buffer_memory)
     {
         auto queue = AudioI2S::capture_queue();
-        auto *buffer_memory = heap_caps_malloc(
-            sizeof(AudioUplinkBuffers), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (buffer_memory == nullptr)
-        {
-            ESP_LOGE(TAG, "Cannot allocate audio uplink buffers in PSRAM");
-            vTaskDelete(nullptr);
-            return;
-        }
-        auto &buffers = *new (buffer_memory) AudioUplinkBuffers{};
+        auto &buffers = *static_cast<AudioUplinkBuffers *>(buffer_memory);
         ESP_LOGI(TAG, "Audio uplink worker ready; stack high-water mark=%u bytes",
                  static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
         uint32_t requested_replay = 0;
         while (true)
         {
+            if (audio_streaming_paused.load())
+            {
+                audio_uplink_quiesced.store(true);
+                ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+                audio_uplink_quiesced.store(false);
+                continue;
+            }
             if (websocket != nullptr && (xEventGroupGetBits(websocket_events) & WEBSOCKET_READY_BIT) != 0 &&
                 xQueueReceive(replay_requests, &requested_replay, 0) == pdTRUE)
             {
@@ -2190,6 +2207,30 @@ o.textContent=await r.text();}
         }
     }
 
+    esp_err_t start_audio_uplink_worker()
+    {
+        if (audio_uplink_task_handle != nullptr || audio_streaming_paused.load())
+            return ESP_OK;
+        auto *buffer_memory = heap_caps_calloc(
+            1, sizeof(AudioUplinkBuffers), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (buffer_memory == nullptr)
+            return ESP_ERR_NO_MEM;
+        auto *buffers = new (buffer_memory) AudioUplinkBuffers{};
+        audio_uplink_quiesced.store(false);
+        if (xTaskCreateWithCaps(audio_uplink_task, "audio_uplink", AUDIO_UPLINK_STACK_BYTES,
+                                buffers, configMAX_PRIORITIES - 4,
+                                &audio_uplink_task_handle,
+                                MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS)
+        {
+            audio_uplink_task_handle = nullptr;
+            buffers->~AudioUplinkBuffers();
+            heap_caps_free(buffer_memory);
+            return ESP_ERR_NO_MEM;
+        }
+        audio_uplink_buffers = buffers;
+        return ESP_OK;
+    }
+
     void network_task(void *)
     {
         esp_netif_create_default_wifi_ap();
@@ -2231,21 +2272,21 @@ o.textContent=await r.text();}
                 vTaskDelete(nullptr);
                 return;
             }
-            if (xTaskCreate(audio_uplink_task, "audio_uplink", AUDIO_UPLINK_STACK_BYTES, nullptr,
-                            configMAX_PRIORITIES - 4, nullptr) != pdPASS)
-            {
-                ESP_LOGE(TAG, "Cannot create audio uplink task: free internal heap=%u, largest block=%u",
-                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
-                vTaskDelete(nullptr);
-                return;
-            }
-
             DeviceConfig current_config{};
             if (xSemaphoreTake(config_mutex, pdMS_TO_TICKS(100)) == pdTRUE)
             {
                 current_config = config;
                 xSemaphoreGive(config_mutex);
+            }
+            const esp_err_t audio_worker_result = start_audio_uplink_worker();
+            if (audio_worker_result != ESP_OK)
+            {
+                ESP_LOGE(TAG, "Cannot create audio uplink worker: %s; free internal heap=%u, largest block=%u",
+                         esp_err_to_name(audio_worker_result),
+                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+                vTaskDelete(nullptr);
+                return;
             }
             wifi_config_t station{};
             std::memcpy(station.sta.ssid, current_config.wifi_ssid.data(), std::strlen(current_config.wifi_ssid.data()));
@@ -2337,7 +2378,9 @@ o.textContent=await r.text();}
         while (true)
         {
             const EventBits_t bits = xEventGroupWaitBits(
-                wifi_events, CONNECTED_BIT | START_AP_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(2000));
+                wifi_events,
+                CONNECTED_BIT | START_AP_BIT | AUDIO_PAUSE_REQUEST_BIT | AUDIO_RESUME_REQUEST_BIT,
+                pdFALSE, pdFALSE, pdMS_TO_TICKS(2000));
 
             if ((bits & START_AP_BIT) != 0)
             {
@@ -2353,6 +2396,42 @@ o.textContent=await r.text();}
                     const char *setup_items[] = {ssid_line, password_line, "Open 192.168.4.1"};
                     DeviceDisplay::set_dashboard("notifications", "SETUP MODE", "Wi-Fi lost. Join AP",
                                                  setup_items, 3, 0, 0, 0, 0, 0, nullptr);
+                }
+            }
+
+            if (audio_streaming_paused.load())
+            {
+                if (websocket != nullptr)
+                {
+                    xSemaphoreTake(websocket_send_mutex, portMAX_DELAY);
+                    esp_websocket_client_stop(websocket);
+                    esp_websocket_client_destroy(websocket);
+                    websocket = nullptr;
+                    xSemaphoreGive(websocket_send_mutex);
+                    xEventGroupClearBits(websocket_events, WEBSOCKET_READY_BIT);
+                }
+                xEventGroupSetBits(wifi_events, AUDIO_PAUSED_BIT);
+                xEventGroupWaitBits(wifi_events, AUDIO_RESUME_REQUEST_BIT,
+                                    pdTRUE, pdTRUE, portMAX_DELAY);
+                xEventGroupClearBits(wifi_events, AUDIO_PAUSE_REQUEST_BIT | AUDIO_PAUSED_BIT);
+                const esp_err_t audio_worker_result = start_audio_uplink_worker();
+                if (audio_worker_result != ESP_OK)
+                {
+                    ESP_LOGE(TAG, "Cannot restore audio uplink worker: %s",
+                             esp_err_to_name(audio_worker_result));
+                }
+                continue;
+            }
+            if ((bits & AUDIO_RESUME_REQUEST_BIT) != 0)
+                xEventGroupClearBits(wifi_events, AUDIO_RESUME_REQUEST_BIT);
+
+            if (audio_uplink_task_handle == nullptr)
+            {
+                const esp_err_t audio_worker_result = start_audio_uplink_worker();
+                if (audio_worker_result != ESP_OK)
+                {
+                    ESP_LOGE(TAG, "Cannot restore audio uplink worker: %s",
+                             esp_err_to_name(audio_worker_result));
                 }
             }
 
@@ -2374,6 +2453,15 @@ o.textContent=await r.text();}
 
             if (websocket == nullptr)
             {
+                if (!has_enough_internal_ram_for_ws())
+                {
+                    ESP_LOGW(TAG, "Deferring WebSocket start; free internal heap=%u, largest block=%u",
+                             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+                    vTaskDelay(WS_RETRY_BACKOFF);
+                    continue;
+                }
+
                 DeviceConfig current_config{};
                 if (xSemaphoreTake(config_mutex, pdMS_TO_TICKS(100)) == pdTRUE)
                 {
@@ -2386,7 +2474,7 @@ o.textContent=await r.text();}
                                               sizeof(normalized_backend)))
                 {
                     ESP_LOGE(TAG, "Invalid backend origin stored in NVS: '%s'", current_config.backend_url.data());
-                    vTaskDelay(pdMS_TO_TICKS(5000));
+                    vTaskDelay(WS_RETRY_BACKOFF);
                     continue;
                 }
 
@@ -2408,25 +2496,19 @@ o.textContent=await r.text();}
                     header_length <= 0 || header_length >= static_cast<int>(sizeof(headers)))
                 {
                     ESP_LOGE(TAG, "WebSocket URI or headers formatted invalidly");
-                    vTaskDelay(pdMS_TO_TICKS(5000));
+                    vTaskDelay(WS_RETRY_BACKOFF);
                     continue;
                 }
 
                 ESP_LOGI(TAG, "Initializing fresh WebSocket client instance for %s", uri);
-                // esp_websocket_client_config_t ws_config{};
-                // ws_config.uri = uri;
-                // ws_config.headers = headers;
-                // ws_config.buffer_size = 4096;
-                // ws_config.task_stack = 10240;
-                // ws_config.ping_interval_sec = 20;
-                // ws_config.network_timeout_ms = 15000;
-                // ws_config.reconnect_timeout_ms = 5000;
-                // ws_config.disable_auto_reconnect = false;
                 esp_websocket_client_config_t ws_config{};
                 ws_config.uri = uri;
                 ws_config.headers = headers;
                 ws_config.buffer_size = 2048;
-                ws_config.task_stack = 6144;
+                ws_config.task_stack = 4096;
+                ws_config.task_prio = 6;
+                ws_config.task_core_id = 1;
+                ws_config.task_core_id_set = true;
                 ws_config.ping_interval_sec = 20;
                 ws_config.network_timeout_ms = 15000;
                 ws_config.reconnect_timeout_ms = 5000;
@@ -2443,23 +2525,43 @@ o.textContent=await r.text();}
                     ws_config.transport = WEBSOCKET_TRANSPORT_OVER_TCP;
                 }
 
+                bool start_failed = false;
                 xSemaphoreTake(websocket_send_mutex, portMAX_DELAY);
                 websocket = esp_websocket_client_init(&ws_config);
                 if (websocket != nullptr)
                 {
                     esp_websocket_register_events(websocket, WEBSOCKET_EVENT_ANY, websocket_event_handler, nullptr);
-                    esp_websocket_client_start(websocket);
+                    const esp_err_t start_result = esp_websocket_client_start(websocket);
+                    if (start_result != ESP_OK)
+                    {
+                        ESP_LOGE(TAG, "Cannot start backend WebSocket task: %s; free internal heap=%u, largest block=%u",
+                                 esp_err_to_name(start_result),
+                                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+                        esp_websocket_client_destroy(websocket);
+                        websocket = nullptr;
+                        start_failed = true;
+                    }
                 }
                 else
                 {
-                    ESP_LOGE(TAG, "Failed to create WebSocket client");
+                    ESP_LOGE(TAG, "Failed to create WebSocket client; free internal heap=%u, largest block=%u",
+                             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+                    start_failed = true;
                 }
                 xSemaphoreGive(websocket_send_mutex);
+                if (start_failed)
+                {
+                    vTaskDelay(WS_RETRY_BACKOFF);
+                    continue;
+                }
             }
             else if (!esp_websocket_client_is_connected(websocket))
             {
                 ESP_LOGD(TAG, "WebSocket client exists but disconnected; reconnection in progress");
             }
+            vTaskDelay(pdMS_TO_TICKS(100));
         }
     }
 
@@ -2467,6 +2569,21 @@ o.textContent=await r.text();}
 
 namespace DeviceNetwork
 {
+
+    bool get_station_ip(char *address, size_t address_capacity)
+    {
+        if (address == nullptr || address_capacity == 0)
+            return false;
+        address[0] = '\0';
+        if (wifi_events == nullptr || (xEventGroupGetBits(wifi_events) & CONNECTED_BIT) == 0)
+            return false;
+
+        esp_netif_t *station_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        esp_netif_ip_info_t station_ip{};
+        if (station_netif == nullptr || esp_netif_get_ip_info(station_netif, &station_ip) != ESP_OK)
+            return false;
+        return esp_ip4addr_ntoa(&station_ip.ip, address, address_capacity) != nullptr;
+    }
 
     esp_err_t request_memory_sync()
     {
@@ -2501,7 +2618,8 @@ namespace DeviceNetwork
         cJSON_AddItemToObject(root, "payload", payload);
         char *encoded = cJSON_PrintUnformatted(root);
         cJSON_Delete(root);
-        if (encoded == nullptr) return ESP_ERR_NO_MEM;
+        if (encoded == nullptr)
+            return ESP_ERR_NO_MEM;
         const int sent = send_websocket_text(
             encoded, static_cast<int>(std::strlen(encoded)), pdMS_TO_TICKS(1000));
         cJSON_free(encoded);
@@ -2533,6 +2651,64 @@ namespace DeviceNetwork
         const int auth_length = std::snprintf(authorization, authorization_capacity, "Bearer %s", current_config.device_token.data());
         return url_length > 0 && url_length < static_cast<int>(url_capacity) &&
                auth_length > 0 && auth_length < static_cast<int>(authorization_capacity);
+    }
+
+    esp_err_t post_miner_event(const char *json, size_t length)
+    {
+        if (json == nullptr || length == 0 || length > 1024)
+            return ESP_ERR_INVALID_ARG;
+
+        DeviceConfig current_config{};
+        if (xSemaphoreTake(config_mutex, pdMS_TO_TICKS(100)) != pdTRUE)
+            return ESP_ERR_TIMEOUT;
+        current_config = config;
+        xSemaphoreGive(config_mutex);
+
+        if (!saved_config_loaded || !station_configured ||
+            current_config.device_token[0] == '\0' ||
+            wifi_events == nullptr || (xEventGroupGetBits(wifi_events) & CONNECTED_BIT) == 0)
+            return ESP_ERR_INVALID_STATE;
+
+        for (const char *ch = current_config.device_id.data(); *ch != '\0'; ++ch)
+        {
+            if (!(std::isalnum(static_cast<unsigned char>(*ch)) || *ch == '.' || *ch == '_' || *ch == '-'))
+                return ESP_ERR_INVALID_ARG;
+        }
+
+        char base[192]{};
+        char url[320]{};
+        char authorization[160]{};
+        if (!make_http_base_url(base, sizeof(base)))
+            return ESP_ERR_INVALID_STATE;
+        const int url_length = std::snprintf(
+            url, sizeof(url), "%s/api/v1/miner/devices/%s/events", base, current_config.device_id.data());
+        const int auth_length = std::snprintf(
+            authorization, sizeof(authorization), "Bearer %s", current_config.device_token.data());
+        if (url_length <= 0 || url_length >= static_cast<int>(sizeof(url)) ||
+            auth_length <= 0 || auth_length >= static_cast<int>(sizeof(authorization)))
+            return ESP_ERR_INVALID_SIZE;
+
+        esp_http_client_config_t http_config{};
+        http_config.url = url;
+        http_config.method = HTTP_METHOD_POST;
+        http_config.timeout_ms = 5000;
+        http_config.crt_bundle_attach = esp_crt_bundle_attach;
+        esp_http_client_handle_t client = esp_http_client_init(&http_config);
+        if (client == nullptr)
+            return ESP_ERR_NO_MEM;
+
+        esp_err_t result = esp_http_client_set_header(client, "Authorization", authorization);
+        if (result == ESP_OK)
+            result = esp_http_client_set_header(client, "Content-Type", "application/json");
+        if (result == ESP_OK)
+            result = esp_http_client_set_post_field(client, json, static_cast<int>(length));
+        if (result == ESP_OK)
+            result = esp_http_client_perform(client);
+        const int status_code = result == ESP_OK ? esp_http_client_get_status_code(client) : 0;
+        esp_http_client_cleanup(client);
+        if (result != ESP_OK)
+            return result;
+        return status_code == 200 ? ESP_OK : ESP_FAIL;
     }
 
     esp_err_t start()
@@ -2604,7 +2780,8 @@ namespace DeviceNetwork
         {
             return ESP_ERR_NO_MEM;
         }
-        if (xTaskCreate(network_task, "device_network", 8192, nullptr, configMAX_PRIORITIES - 5, nullptr) != pdPASS)
+        if (xTaskCreatePinnedToCore(network_task, "device_network", 6144, nullptr,
+                                    6, nullptr, 0) != pdPASS)
         {
             vEventGroupDelete(wifi_events);
             wifi_events = nullptr;
@@ -2622,6 +2799,68 @@ namespace DeviceNetwork
         const EventBits_t bits = xEventGroupWaitBits(
             wifi_events, CONNECTED_BIT, pdFALSE, pdTRUE, pdMS_TO_TICKS(timeout_ms));
         return (bits & CONNECTED_BIT) != 0 ? ESP_OK : ESP_ERR_TIMEOUT;
+    }
+
+    esp_err_t pause_audio_streaming()
+    {
+        if (wifi_events == nullptr)
+            return ESP_ERR_INVALID_STATE;
+        audio_streaming_paused.store(true);
+        esp_err_t result = AudioI2S::set_capture_enabled(false);
+        if (result != ESP_OK)
+        {
+            audio_streaming_paused.store(false);
+            return result;
+        }
+        AudioI2S::clear_capture_queue();
+        xEventGroupSetBits(wifi_events, AUDIO_PAUSE_REQUEST_BIT);
+
+        TaskHandle_t audio_task = audio_uplink_task_handle;
+        if (audio_task != nullptr)
+        {
+            const TickType_t started = xTaskGetTickCount();
+            while (!audio_uplink_quiesced.load())
+            {
+                if (xTaskGetTickCount() - started >= pdMS_TO_TICKS(3500))
+                {
+                    audio_streaming_paused.store(false);
+                    xTaskNotifyGive(audio_task);
+                    resume_audio_streaming();
+                    return ESP_ERR_TIMEOUT;
+                }
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+            vTaskDeleteWithCaps(audio_task);
+            audio_uplink_task_handle = nullptr;
+            audio_uplink_quiesced.store(false);
+            if (audio_uplink_buffers != nullptr)
+            {
+                audio_uplink_buffers->~AudioUplinkBuffers();
+                heap_caps_free(audio_uplink_buffers);
+                audio_uplink_buffers = nullptr;
+            }
+        }
+
+        const EventBits_t bits = xEventGroupWaitBits(
+            wifi_events, AUDIO_PAUSED_BIT, pdFALSE, pdTRUE, pdMS_TO_TICKS(3500));
+        if ((bits & AUDIO_PAUSED_BIT) == 0)
+        {
+            resume_audio_streaming();
+            return ESP_ERR_TIMEOUT;
+        }
+        return ESP_OK;
+    }
+
+    esp_err_t resume_audio_streaming()
+    {
+        if (wifi_events == nullptr)
+            return ESP_ERR_INVALID_STATE;
+        audio_streaming_paused.store(false);
+        const esp_err_t capture_result =
+            AudioI2S::set_capture_enabled(microphone_stream_enabled.load());
+        xEventGroupClearBits(wifi_events, AUDIO_PAUSE_REQUEST_BIT | AUDIO_PAUSED_BIT);
+        xEventGroupSetBits(wifi_events, AUDIO_RESUME_REQUEST_BIT);
+        return capture_result;
     }
 
 }

@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 import os
+import base64
+import json
 import wave
+from datetime import datetime, timezone
 from functools import lru_cache
 from io import BytesIO
+from typing import Any
 
 
 MODEL_NAME = "resemblyzer-voice-encoder"
+VOICE_CHAIN_FORMAT = "voice-chain-v1"
+MIN_VOICE_TRAINING_DAYS = 7
 
 
 class BiometricUnavailable(RuntimeError):
@@ -81,7 +87,7 @@ def _audio_array(audio: bytes, min_seconds: float = 3.0, min_rms: float = 0.005)
     return normalized, 16_000
 
 
-def create_enrollment(audio: bytes) -> str:
+def _embedding(audio: bytes):
     waveform, sample_rate = _audio_array(audio, min_seconds=3.0, min_rms=0.005)
     import numpy as np
     try:
@@ -94,52 +100,177 @@ def create_enrollment(audio: bytes) -> str:
         raise BiometricUnavailable("voice embedding model could not process the sample") from exc
     if embedding.ndim != 1 or embedding.size < 10 or not np.isfinite(embedding).all():
         raise BiometricUnavailable("voice embedding model returned invalid data")
-    return _fernet().encrypt(embedding.tobytes()).decode()
+    norm = float(np.linalg.norm(embedding))
+    if norm == 0:
+        raise BiometricUnavailable("voice embedding model returned a zero vector")
+    return (embedding / norm).astype("<f4").tobytes()
+
+
+def _decode_profile(encrypted_profile: str) -> tuple[bool, bool, list[tuple[str | None, bytes]]]:
+    import numpy as np
+    from cryptography.fernet import InvalidToken
+
+    try:
+        plaintext = _fernet().decrypt(encrypted_profile.encode())
+    except InvalidToken as exc:
+        raise BiometricUnavailable("stored voice embedding could not be decrypted") from exc
+
+    try:
+        payload: Any = json.loads(plaintext)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        payload = None
+    if isinstance(payload, dict) and payload.get("format") == VOICE_CHAIN_FORMAT:
+        raw_samples = payload.get("samples")
+        if not isinstance(raw_samples, list):
+            raise BiometricUnavailable("stored voice chain is malformed")
+        samples: list[tuple[str | None, bytes]] = []
+        for item in raw_samples:
+            if not isinstance(item, dict) or not isinstance(item.get("embedding"), str):
+                raise BiometricUnavailable("stored voice chain sample is malformed")
+            try:
+                embedding = base64.b64decode(item["embedding"], validate=True)
+            except ValueError as exc:
+                raise BiometricUnavailable("stored voice chain sample is malformed") from exc
+            vector = np.frombuffer(embedding, dtype="<f4")
+            if vector.ndim != 1 or vector.size < 10 or not np.isfinite(vector).all():
+                raise BiometricUnavailable("stored voice chain vector is invalid")
+            day = item.get("day")
+            if day is not None and not isinstance(day, str):
+                raise BiometricUnavailable("stored voice chain date is invalid")
+            samples.append((day, embedding))
+        return bool(payload.get("active", False)), bool(payload.get("training", False)), samples
+
+    vector = np.frombuffer(plaintext, dtype="<f4")
+    if vector.ndim != 1 or vector.size < 10 or not np.isfinite(vector).all():
+        raise BiometricUnavailable("stored voice embedding dimensions are invalid")
+    return True, False, [(None, vector.astype("<f4").tobytes())]
+
+
+def _encode_profile(
+    samples: list[tuple[str | None, bytes]],
+    *,
+    active: bool,
+    training: bool,
+) -> str:
+    payload = {
+        "format": VOICE_CHAIN_FORMAT,
+        "active": active,
+        "training": training,
+        "samples": [
+            {"day": day, "embedding": base64.b64encode(embedding).decode("ascii")}
+            for day, embedding in samples
+        ],
+    }
+    return _fernet().encrypt(json.dumps(payload, separators=(",", ":")).encode()).decode()
+
+
+def voice_profile_status(encrypted_profile: str | None) -> dict[str, int | bool]:
+    if encrypted_profile is None:
+        return {
+            "active": False,
+            "training": False,
+            "sample_count": 0,
+            "training_days": 0,
+            "days_remaining": MIN_VOICE_TRAINING_DAYS,
+        }
+    active, training, samples = _decode_profile(encrypted_profile)
+    training_days = len({day for day, _ in samples if day is not None})
+    return {
+        "active": active,
+        "training": training,
+        "sample_count": len(samples),
+        "training_days": training_days,
+        "days_remaining": max(0, MIN_VOICE_TRAINING_DAYS - training_days),
+    }
+
+
+def create_training_profile(encrypted_profile: str | None = None) -> str:
+    if encrypted_profile is None:
+        samples: list[tuple[str | None, bytes]] = []
+    else:
+        _, _, samples = _decode_profile(encrypted_profile)
+    return _encode_profile(samples, active=False, training=True)
+
+
+def set_voice_recognition_active(encrypted_profile: str, active: bool) -> str:
+    _, training, samples = _decode_profile(encrypted_profile)
+    if active and len({day for day, _ in samples if day is not None}) < MIN_VOICE_TRAINING_DAYS:
+        raise ValueError("voice recognition requires seven distinct training days")
+    return _encode_profile(samples, active=active, training=not active and training)
+
+
+def set_voice_training_mode(encrypted_profile: str, training: bool) -> str:
+    active, _, samples = _decode_profile(encrypted_profile)
+    return _encode_profile(samples, active=False if training else active, training=training)
+
+
+def append_voice_sample(
+    audio: bytes,
+    encrypted_profile: str,
+    *,
+    allow_active: bool = False,
+    minimum_similarity: float = 0.65,
+) -> str | None:
+    """Append one suitable daily sample without replacing any learned voice pattern."""
+    import numpy as np
+
+    active, training, samples = _decode_profile(encrypted_profile)
+    if not training and not (active and allow_active):
+        return None
+    today = datetime.now(timezone.utc).date().isoformat()
+    if any(day == today for day, _ in samples):
+        return None
+    sample = np.frombuffer(_embedding(audio), dtype="<f4").astype(np.float32)
+    if samples:
+        references = [np.frombuffer(raw, dtype="<f4").astype(np.float32) for _, raw in samples]
+        similarities = [
+            float(np.dot(sample, reference) / (np.linalg.norm(sample) * np.linalg.norm(reference)))
+            for reference in references
+            if np.linalg.norm(reference) > 0
+        ]
+        if not similarities or max(similarities) < minimum_similarity:
+            return None
+    samples.append((today, sample.astype("<f4").tobytes()))
+    return _encode_profile(samples, active=active, training=training)
+
+
+def append_enrollment_sample(audio: bytes, encrypted_profile: str) -> str | None:
+    return append_voice_sample(audio, encrypted_profile)
+
+
+def merge_enrollment_profiles(existing_profile: str, new_profile: str) -> str:
+    _, _, existing_samples = _decode_profile(existing_profile)
+    _, _, new_samples = _decode_profile(new_profile)
+    known_days = {day for day, _ in existing_samples if day is not None}
+    for day, embedding in new_samples:
+        if day is None or day not in known_days:
+            existing_samples.append((day, embedding))
+            if day is not None:
+                known_days.add(day)
+    return _encode_profile(
+        existing_samples,
+        active=False,
+        training=True,
+    )
+
+
+def create_enrollment(audio: bytes) -> str:
+    embedding = _embedding(audio)
+    day = datetime.now(timezone.utc).date().isoformat()
+    return _encode_profile([(day, embedding)], active=False, training=True)
 
 
 def adapt_enrollment(audio: bytes, encrypted_embedding: str) -> str | None:
-    """Gently adapt an enrollment using a long, high-confidence owner utterance."""
-    from cryptography.fernet import InvalidToken
-
-    waveform, sample_rate = _audio_array(audio, min_seconds=3.0, min_rms=0.005)
-    import numpy as np
-    try:
-        from resemblyzer import preprocess_wav
-        processed = preprocess_wav(waveform, source_sr=sample_rate)
-        sample = np.asarray(_encoder().embed_utterance(processed), dtype=np.float32)
-        reference_bytes = _fernet().decrypt(encrypted_embedding.encode())
-    except InvalidToken as exc:
-        raise BiometricUnavailable("stored voice embedding could not be decrypted") from exc
-    except BiometricUnavailable:
-        raise
-    except (ValueError, RuntimeError, OSError) as exc:
-        raise BiometricUnavailable("voice embedding model could not process the sample") from exc
-
-    reference = np.frombuffer(reference_bytes, dtype="<f4").astype(np.float32)
-    if (sample.ndim != 1 or sample.shape != reference.shape or sample.size < 10
-            or not np.isfinite(sample).all() or not np.isfinite(reference).all()):
-        raise BiometricUnavailable("voice embedding dimensions are invalid")
-    sample_norm = float(np.linalg.norm(sample))
-    reference_norm = float(np.linalg.norm(reference))
-    if sample_norm == 0 or reference_norm == 0:
-        return None
-    sample /= sample_norm
-    reference /= reference_norm
-    similarity = float(np.dot(sample, reference))
-    if similarity < 0.88:
-        return None
-
-    updated = (reference * 0.98) + (sample * 0.02)
-    updated_norm = float(np.linalg.norm(updated))
-    if updated_norm == 0:
-        return None
-    updated /= updated_norm
-    return _fernet().encrypt(updated.astype("<f4").tobytes()).decode()
+    """Compatibility wrapper: append high-confidence samples rather than replacing the profile."""
+    return append_voice_sample(
+        audio,
+        encrypted_embedding,
+        allow_active=True,
+        minimum_similarity=0.88,
+    )
 
 
 def compare_voice(audio: bytes, encrypted_embedding: str) -> float:
-    from cryptography.fernet import InvalidToken
-
     # Allow shorter (0.6s+) and quieter (min_rms=0.0015, ~RMS 50 on int16) live ESP32 utterances
     waveform, sample_rate = _audio_array(audio, min_seconds=0.6, min_rms=0.0015)
     import numpy as np
@@ -152,13 +283,22 @@ def compare_voice(audio: bytes, encrypted_embedding: str) -> float:
             _encoder().embed_utterance(processed),
             dtype=np.float32,
         )
-        reference_bytes = _fernet().decrypt(encrypted_embedding.encode())
-    except InvalidToken as exc:
-        raise BiometricUnavailable("stored voice embedding could not be decrypted") from exc
-    reference = np.frombuffer(reference_bytes, dtype="<f4").astype(np.float32)
-    if actual.shape != reference.shape or not np.isfinite(actual).all() or not np.isfinite(reference).all():
+        _, _, samples = _decode_profile(encrypted_embedding)
+    except BiometricUnavailable:
+        raise
+    except (ImportError, ValueError, RuntimeError, OSError) as exc:
+        raise BiometricUnavailable("voice embedding model could not process the sample") from exc
+    if not np.isfinite(actual).all():
         raise BiometricUnavailable("voice embedding dimensions are invalid")
-    denominator = float(np.linalg.norm(actual) * np.linalg.norm(reference))
-    if denominator == 0:
+    actual_norm = float(np.linalg.norm(actual))
+    if actual_norm == 0:
         return 0.0
-    return float(np.dot(actual, reference) / denominator)
+    scores = []
+    for _, reference_bytes in samples:
+        reference = np.frombuffer(reference_bytes, dtype="<f4").astype(np.float32)
+        if actual.shape != reference.shape or not np.isfinite(reference).all():
+            raise BiometricUnavailable("voice embedding dimensions are invalid")
+        denominator = actual_norm * float(np.linalg.norm(reference))
+        if denominator > 0:
+            scores.append(float(np.dot(actual, reference) / denominator))
+    return max(scores, default=0.0)

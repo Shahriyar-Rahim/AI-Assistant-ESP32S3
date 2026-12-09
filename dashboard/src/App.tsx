@@ -2325,6 +2325,11 @@ function BiometricPage() {
     queryFn: () =>
       fetchJson<{
         enrolled: boolean;
+        recognition_active: boolean;
+        training: boolean;
+        sample_count: number;
+        training_days: number;
+        training_days_required: number;
         threshold: number;
         anti_spoofing: string;
       }>("/api/v1/biometric/status"),
@@ -2393,7 +2398,7 @@ function BiometricPage() {
       );
       setIsRecording(false);
       setResult(
-        `Master voice enrolled from '${response.source_device}' (${response.model}).`,
+        `Voice sample added from '${response.source_device}' (${response.model}); earlier patterns are retained.`,
       );
       await query.refetch();
     } catch (reason) {
@@ -2430,7 +2435,7 @@ function BiometricPage() {
       }>(`/api/v1/biometric/${mode}`, { method: "POST", body: data });
       setResult(
         mode === "enroll"
-          ? "Master voice enrollment saved (audio discarded)."
+          ? "Voice pattern added to the encrypted training chain; earlier patterns are retained."
           : `Verified: ${response.verified}; similarity ${response.similarity}; threshold ${response.threshold}`,
       );
       setError("");
@@ -2447,7 +2452,7 @@ function BiometricPage() {
       <PageHeading
         eyebrow="IDENTITY"
         title="Voice security"
-        description="Embeddings are encrypted; voice similarity is not liveness or replay protection."
+        description="Voice patterns are encrypted and append-only. Recognition stays off until you activate it after training."
       />
       <section className="panel">
         <div className="panel-heading">
@@ -2455,8 +2460,8 @@ function BiometricPage() {
             <h2>Enroll directly from ESP32-S3</h2>
             <p>
               {isRecording
-                ? `Recording from ${activeDeviceId} (${recordSeconds}s) — assistant wake-word is paused. Speak for 4–8 seconds, then click Finish.`
-                : "Click Start Recording to capture your voice directly from the ESP32 microphone without triggering assistant mode."}
+                ? `Recording from ${activeDeviceId} (${recordSeconds}s) — wake-word is paused. Speak for 4–8 seconds, then add this pattern to the chain.`
+                : "Add a 3–20 second sample from the ESP32 microphone. It joins the encrypted chain and does not activate recognition."}
             </p>
           </div>
           <span className="protocol-chip">
@@ -2489,7 +2494,7 @@ function BiometricPage() {
               onClick={() => void startRecording()}
             >
               <Radio size={16} />
-              Enroll from {activeDeviceId}
+              Add pattern from {activeDeviceId}
             </button>
           ) : (
             <div className="button-row">
@@ -2502,7 +2507,7 @@ function BiometricPage() {
                   ? "Saving…"
                   : recordSeconds < 3
                     ? `Speak (${3 - recordSeconds}s left)…`
-                    : "Finish & Enroll"}
+                    : "Add pattern"}
               </button>
               <button
                 type="button"
@@ -2518,23 +2523,29 @@ function BiometricPage() {
       </section>
       <section className="panel">
         <p>
-          Enrollment: {query.data?.enrolled ? "Configured" : "Not enrolled"} ·
+          Recognition: {query.data?.recognition_active ? "Active" : "Off"} ·
+          Training: {query.data?.training ? "On" : "Off"} · Patterns:{" "}
+          {query.data?.sample_count ?? 0} · Learned days:{" "}
+          {query.data?.training_days ?? 0}/{query.data?.training_days_required ?? 7} ·
           Threshold: {query.data?.threshold ?? "—"} · Anti-spoofing:{" "}
           {query.data?.anti_spoofing ?? "—"}
         </p>
         <p>
-          Or upload a clear 3–20 second PCM WAV sample manually. Audio files are
-          not retained.
+          Say “Hey, let’s train you to learn my voice” to begin. During training,
+          say a clear sentence lasting at least three seconds on each of seven
+          different days, then say “activate voice recognition.” While recognition
+          is off, only training controls and sample collection are accepted. Voice
+          matching is not secure authentication; train in a private space.
         </p>
         <form
           className="form-grid"
           onSubmit={(event) => submit(event, "enroll")}
         >
           <label>
-            Enrollment recording
+            Add a sample to the training chain
             <input type="file" name="file" accept="audio/wav,.wav" required />
           </label>
-          <button>Enroll / replace</button>
+          <button>Add sample & start training</button>
         </form>
         <form
           className="form-grid"

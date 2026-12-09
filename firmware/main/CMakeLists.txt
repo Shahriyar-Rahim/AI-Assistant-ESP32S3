@@ -3,6 +3,7 @@ idf_component_register(
         "main.cpp" 
         "audio_i2s.cpp" 
         "device_network.cpp" 
+        "device_miner.cpp"
         "device_display.cpp"  
         "device_games.cpp" 
         "device_schedule.cpp" 
@@ -32,6 +33,7 @@ idf_component_register(
         nvs_flash 
         esp_event 
         esp_http_server 
+        lwip
         esp_http_client 
         app_update 
         cjson 

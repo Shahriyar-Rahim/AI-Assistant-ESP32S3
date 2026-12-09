@@ -10,6 +10,7 @@
 #include "audio_i2s.h"
 #include "device_display.h"
 #include "device_games.h"
+#include "device_miner.h"
 #include "device_storage.h"
 #include "esp_afe_sr_iface.h"
 #include "esp_afe_sr_models.h"
@@ -50,6 +51,9 @@ enum Command : int {
     CMD_ONLINE,
     CMD_SLEEP,
     CMD_SEARCH_KB,
+    CMD_START_MINER,
+    CMD_STOP_MINER,
+    CMD_MINER_STATUS,
     CMD_ADD_NOTE,
     CMD_ADD_TODO,
     CMD_ADD_SCHEDULE,
@@ -116,6 +120,12 @@ constexpr Phrase BASE_PHRASES[] = {
     {CMD_SEARCH_KB, "search knowledge"},
     {CMD_SEARCH_KB, "look up"},
     {CMD_SEARCH_KB, "search for"},
+    {CMD_START_MINER, "start bitcoin miner"},
+    {CMD_START_MINER, "start the bitcoin miner"},
+    {CMD_STOP_MINER, "stop bitcoin miner"},
+    {CMD_STOP_MINER, "stop mining"},
+    {CMD_MINER_STATUS, "bitcoin miner status"},
+    {CMD_MINER_STATUS, "miner status"},
 };
 
 constexpr Phrase GAME_INPUT_PHRASES[] = {
@@ -542,6 +552,13 @@ void handle_command(const esp_mn_results_t* results) {
         reply.handled = true;
         break;
     }
+    case CMD_START_MINER:
+    case CMD_STOP_MINER:
+    case CMD_MINER_STATUS:
+        reply.handled = DeviceMiner::handle_voice_command(normalized, reply.speech,
+                                                          sizeof(reply.speech));
+        if (reply.handled) reply.sound = "success";
+        break;
     case CMD_ADD_NOTE:
         if (std::strstr(normalized, "take a note about") == nullptr) {
             append_local_item(DeviceStorage::append_note, "note", normalized, "remember", reply);
