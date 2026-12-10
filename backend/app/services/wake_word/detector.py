@@ -40,8 +40,17 @@ class WakeWordDetector:
             model = Model(wakeword_models=[str(path)], inference_framework="onnx")
         except ImportError as exc:
             raise WakeWordUnavailable("install backend/requirements-wakeword.txt") from exc
-        except (OSError, RuntimeError, ValueError) as exc:
-            raise WakeWordUnavailable("wake-word model could not be loaded") from exc
+        except Exception as exc:
+            detail = str(exc)
+            if "NO_SUCHFILE" in detail.upper() and any(
+                name in detail for name in ("melspectrogram.onnx", "embedding_model.onnx")
+            ):
+                raise WakeWordUnavailable(
+                    "OpenWakeWord's shared ONNX feature assets are missing. Run this in the backend "
+                    "virtual environment: python -c \"from openwakeword.utils import download_models; "
+                    "download_models(model_names=['hey_buddy'])\""
+                ) from exc
+            raise WakeWordUnavailable(f"wake-word model or OpenWakeWord assets could not be loaded: {exc}") from exc
 
         def infer(pcm: object) -> dict[str, float]:
             samples = np.frombuffer(pcm, dtype="<i2")

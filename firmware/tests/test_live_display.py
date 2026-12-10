@@ -52,6 +52,17 @@ def test_display_automatically_prefers_ssd1306_and_falls_back_to_st7735() -> Non
     assert "esp_driver_i2c" in build
 
 
+def test_oled_dashboard_shows_voice_state_and_separates_dashboard_rows() -> None:
+    display = (ROOT / "main" / "device_display.cpp").read_text()
+    assert 'display_model.face == FaceState::Listening ? "LISTENING"' in display
+    assert 'display_model.face == FaceState::Thinking ? "THINKING"' in display
+    assert 'display_model.face == FaceState::Speaking ? "SPEAKING"' in display
+    assert "draw_text(status, 32, 2, 1, COLOR_BACKGROUND, 14);" in display
+    assert "draw_text(display_model.title.data(), 3, 12, 1, COLOR_TEXT, 22);" in display
+    assert "fill_rect(3, y + 1, 3, 3, COLOR_TEXT);" in display
+    assert "draw_line(3, 56, 124, 56, COLOR_TEXT, 1);" in display
+
+
 def test_tft_dashboard_uses_lvgl_widgets_with_game_and_oled_fallbacks() -> None:
     display = (ROOT / "main" / "device_display.cpp").read_text()
     assert "lv_disp_drv_register(&lv_display_driver)" in display
@@ -87,35 +98,6 @@ def test_tft_layout_bounds_and_pagination(tmp_path: Path) -> None:
     subprocess.run(["c++", "-std=c++17", "-I", str(ROOT / "include"),
                     str(source), "-o", str(executable)], check=True)
     subprocess.run([str(executable)], check=True)
-
-
-def test_miner_display_shows_all_metrics_and_rotates_long_values() -> None:
-    miner = (ROOT / "main" / "device_miner.cpp").read_text()
-    display = (ROOT / "main" / "device_display.cpp").read_text()
-    network = (ROOT / "main" / "device_network.cpp").read_text()
-    network_header = (ROOT / "include" / "device_network.h").read_text()
-    assert 'char items[10][128]' in miner
-    assert 'item_ptrs, 10,' in miner
-    for metric in (
-        '"Status: %s"',
-        '"Pool: %s:%u"',
-        '"Rate: %.3g kH/s"',
-        '"Total hashes: %llu"',
-        '"Best share: %.4g"',
-        '"Shares A/R/S: %llu/%llu/%llu"',
-        '"Net target hits: %llu"',
-        '"Queued events: %u"',
-        '"Device IP: %s"',
-        '"URL: http://%s:%u/miner"',
-    ):
-        assert metric in miner
-    assert '"PIN: %s"' in miner
-    assert "bool get_station_ip(char* address, size_t address_capacity);" in network_header
-    assert 'bool get_station_ip(char *address, size_t address_capacity)' in network
-    assert 'MINER_TEXT_WINDOW = 18' in display
-    assert 'MINER_PAGE_FRAMES = 120' in display
-    assert '"Items %u-%u/%u"' in display
-    assert "display_model.animation_frame % 5 == 0" in display
 
 
 def test_face_dashboard_lifecycle_and_tick_wrap(tmp_path: Path) -> None:

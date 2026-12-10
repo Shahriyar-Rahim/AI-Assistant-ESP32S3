@@ -46,8 +46,6 @@ namespace
     constexpr uint16_t COLOR_MUTED = 0xBDF7;
     constexpr size_t MAX_DISPLAY_ITEMS = 10;
     constexpr size_t DISPLAY_TEXT_SIZE = 128;
-    constexpr size_t MINER_TEXT_WINDOW = 18;
-    constexpr uint32_t MINER_PAGE_FRAMES = 120;
     constexpr uint16_t OLED_ADDRESS_PRIMARY = 0x3C;
     constexpr uint16_t OLED_ADDRESS_SECONDARY = 0x3D;
     constexpr size_t OLED_WIDTH = 128;
@@ -468,23 +466,10 @@ namespace
         lv_obj_clear_flag(lv_footer, LV_OBJ_FLAG_HIDDEN);
         lv_label_set_text(lv_title, display_model.title.data());
         lv_label_set_text(lv_detail, display_model.detail.data());
-        const bool miner_page = std::strcmp(display_model.page.data(), "miner") == 0;
         const size_t visible = active_panel == Panel::Oled ? 1 : DashboardLayout::visible_items;
         size_t first = 0;
         if (active_panel != Panel::Oled)
-        {
-            if (miner_page)
-            {
-                const size_t pages = (display_model.item_count + visible - 1) / visible;
-                first = pages == 0
-                            ? 0
-                            : (display_model.animation_frame / MINER_PAGE_FRAMES % pages) * visible;
-            }
-            else
-            {
-                first = DashboardLayout::first_item(display_model.item_count, display_model.animation_frame);
-            }
-        }
+            first = DashboardLayout::first_item(display_model.item_count, display_model.animation_frame);
         for (size_t index = 0; index < MAX_DISPLAY_ITEMS; ++index)
         {
             lv_obj_clear_flag(lv_items[index], LV_OBJ_FLAG_HIDDEN);
@@ -496,43 +481,12 @@ namespace
             }
 
             const char *text = display_model.items[item].data();
-            if (miner_page)
-            {
-                const size_t length = std::strlen(text);
-                if (length > MINER_TEXT_WINDOW)
-                {
-                    const size_t start = (display_model.animation_frame / 5) %
-                                         (length - MINER_TEXT_WINDOW + 1);
-                    char window[MINER_TEXT_WINDOW + 1]{};
-                    std::memcpy(window, text + start, MINER_TEXT_WINDOW);
-                    lv_label_set_text(lv_items[index], window);
-                }
-                else
-                {
-                    lv_label_set_text(lv_items[index], text);
-                }
-                lv_label_set_long_mode(lv_items[index], LV_LABEL_LONG_CLIP);
-            }
-            else
-            {
-                lv_label_set_text(lv_items[index], text);
-                lv_label_set_long_mode(lv_items[index], LV_LABEL_LONG_DOT);
-            }
+            lv_label_set_text(lv_items[index], text);
+            lv_label_set_long_mode(lv_items[index], LV_LABEL_LONG_DOT);
         }
         char counts[48];
-        if (miner_page && display_model.item_count > DashboardLayout::visible_items)
-        {
-            const size_t last = std::min(first + visible, display_model.item_count);
-            std::snprintf(counts, sizeof(counts), "Items %u-%u/%u",
-                          static_cast<unsigned>(first + 1),
-                          static_cast<unsigned>(last),
-                          static_cast<unsigned>(display_model.item_count));
-        }
-        else
-        {
-            std::snprintf(counts, sizeof(counts), "T:%u R:%u N:%u A:%u", display_model.todos,
-                          display_model.reminders, display_model.notes, display_model.alarms);
-        }
+        std::snprintf(counts, sizeof(counts), "T:%u R:%u N:%u A:%u", display_model.todos,
+                      display_model.reminders, display_model.notes, display_model.alarms);
         lv_label_set_text(lv_footer, counts);
         render_lv_face(true);
         lv_obj_invalidate(lv_disp_get_scr_act(lv_display));
@@ -1167,23 +1121,32 @@ namespace
             oled_frame_buffer.fill(0);
             fill_rect(0, 0, OLED_WIDTH, 9, COLOR_TEXT);
             draw_text("BUDDY", 3, 2, 1, COLOR_BACKGROUND, 8);
+            const char *status = display_model.face == FaceState::Listening ? "LISTENING"
+                                 : display_model.face == FaceState::Thinking ? "THINKING"
+                                 : display_model.face == FaceState::Speaking ? "SPEAKING"
+                                 : display_model.face == FaceState::Error ? "CHECK"
+                                 : display_model.face == FaceState::Sleeping ? "SLEEP"
+                                                                             : "READY";
+            draw_text(status, 32, 2, 1, COLOR_BACKGROUND, 14);
             draw_face(display_model.face, display_model.blink, display_model.animation_frame);
             draw_emoji(display_model.emoji.data(), 88, 1, 16);
-            draw_text(display_model.title.data(), 3, 12, 1, COLOR_TEXT, 25);
-            draw_text(display_model.detail.data(), 3, 21, 1, COLOR_TEXT, 28);
-            draw_line(3, 28, 124, 28, COLOR_TEXT, 1);
-            int y = 31;
+            draw_text(display_model.title.data(), 3, 12, 1, COLOR_TEXT, 22);
+            draw_text(display_model.detail.data(), 3, 21, 1, COLOR_TEXT, 22);
+            draw_line(3, 29, 124, 29, COLOR_TEXT, 1);
+            int y = 32;
             for (size_t index = 0; index < display_model.item_count && index < 3; ++index)
             {
-                draw_text(display_model.items[index].data(), 3, y, 1, COLOR_TEXT, 29);
+                fill_rect(3, y + 1, 3, 3, COLOR_TEXT);
+                draw_text(display_model.items[index].data(), 10, y, 1, COLOR_TEXT, 28);
                 y += 8;
             }
+            draw_line(3, 56, 124, 56, COLOR_TEXT, 1);
             char counts[40];
             std::snprintf(
                 counts, sizeof(counts), "T:%u R:%u N:%u A:%u",
                 display_model.todos, display_model.reminders,
                 display_model.notes, display_model.alarms);
-            draw_text(counts, 3, 57, 1, COLOR_TEXT, 29);
+            draw_text(counts, 3, 58, 1, COLOR_TEXT, 29);
             return;
         }
         frame_buffer.fill(COLOR_BACKGROUND);
@@ -1395,15 +1358,8 @@ namespace
             ++display_model.animation_frame;
             if (active_panel == Panel::Tft && display_lifecycle.dashboard() && !display_model.game_active)
             {
-                if (std::strcmp(display_model.page.data(), "miner") == 0)
-                {
-                    if (display_model.animation_frame % 5 == 0 ||
-                        (display_model.item_count > DashboardLayout::visible_items &&
-                         display_model.animation_frame % MINER_PAGE_FRAMES == 0))
-                        update = true;
-                }
-                else if (display_model.item_count > DashboardLayout::visible_items &&
-                         display_model.animation_frame % DashboardLayout::page_frames == 0)
+                if (display_model.item_count > DashboardLayout::visible_items &&
+                    display_model.animation_frame % DashboardLayout::page_frames == 0)
                 {
                     update = true;
                 }

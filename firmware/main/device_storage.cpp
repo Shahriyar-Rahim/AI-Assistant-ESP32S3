@@ -24,6 +24,8 @@
 #include "freertos/task.h"
 #include "hardware_config.h"
 #include "sdmmc_cmd.h"
+#include "usb/msc_host.h"
+#include "usb/msc_host_vfs.h"
 
 namespace DeviceStorage {
 
@@ -41,6 +43,7 @@ namespace {
 
 constexpr char TAG[] = "device_storage";
 constexpr char MOUNT_POINT[] = "/sd";
+constexpr char USB_MOUNT_POINT[] = "/usb";
 constexpr char LOCAL_MOUNT_POINT[] = "/local";
 constexpr char LOCAL_PARTITION_LABEL[] = "littlefs";
 constexpr char BACKEND_SNAPSHOT_PATH[] = "/local/backend_snapshot.json";
@@ -51,7 +54,11 @@ constexpr size_t WAV_BLOCK_SAMPLES = 320;
 
 SemaphoreHandle_t storage_mutex = nullptr;
 sdmmc_card_t* card = nullptr;
+msc_host_device_handle_t usb_device = nullptr;
+msc_host_vfs_handle_t usb_vfs = nullptr;
 std::atomic_bool card_available{false};
+std::atomic_bool usb_storage_available{false};
+std::atomic_bool usb_msc_driver_installed{false};
 std::atomic_bool local_storage_available{false};
 bool spi_bus_ready = false;
 int last_notified_state = -1;
@@ -206,32 +213,147 @@ esp_err_t unmount_card_locked() {
     return result;
 }
 
-void notify_card_state(bool inserted, esp_err_t reason) {
-    const int state = inserted ? 1 : 0;
+struct StorageLock {
+    bool locked;
+
+    explicit StorageLock(TickType_t timeout)
+        : locked(storage_mutex != nullptr && xSemaphoreTake(storage_mutex, timeout) == pdTRUE) {}
+
+    ~StorageLock() {
+        if (locked) xSemaphoreGive(storage_mutex);
+    }
+
+    void unlock() {
+        if (locked) {
+            xSemaphoreGive(storage_mutex);
+            locked = false;
+        }
+    }
+};
+
+void notify_card_state(bool models_ready, esp_err_t reason);
+
+bool model_assets_ready(const char* root) {
+    char path[96]{};
+    struct stat info{};
+    const int wake_length = std::snprintf(
+        path, sizeof(path), "%s/wn10_en_heybuddy/_MODEL_INFO_", root);
+    if (wake_length < 0 || static_cast<size_t>(wake_length) >= sizeof(path) ||
+        stat(path, &info) != 0) {
+        return false;
+    }
+    const int command_length = std::snprintf(
+        path, sizeof(path), "%s/mn7_en/_MODEL_INFO_", root);
+    if (command_length < 0 || static_cast<size_t>(command_length) >= sizeof(path) ||
+        stat(path, &info) != 0) {
+        return false;
+    }
+    const int fst_length = std::snprintf(
+        path, sizeof(path), "%s/fst/commands_en.txt", root);
+    return fst_length >= 0 && static_cast<size_t>(fst_length) < sizeof(path) &&
+        stat(path, &info) == 0;
+}
+
+void on_usb_msc_event(const msc_host_event_t* event, void*) {
+    if (event == nullptr) return;
+    StorageLock lock(portMAX_DELAY);
+    if (!lock.locked) {
+        ESP_LOGE(TAG, "Cannot lock storage while handling USB mass-storage event");
+        return;
+    }
+
+    if (event->event == msc_host_event_t::MSC_DEVICE_CONNECTED) {
+        if (usb_device != nullptr) {
+            ESP_LOGW(TAG, "Ignoring additional USB mass-storage device; only one drive is supported");
+            return;
+        }
+        msc_host_device_handle_t device = nullptr;
+        esp_err_t result = msc_host_install_device(event->device.address, &device);
+        if (result != ESP_OK) {
+            ESP_LOGE(TAG, "Cannot initialize USB mass-storage device: %s", esp_err_to_name(result));
+            return;
+        }
+        msc_host_device_info_t info{};
+        result = msc_host_get_device_info(device, &info);
+        if (result != ESP_OK) {
+            ESP_LOGE(TAG, "Cannot read USB mass-storage device info: %s", esp_err_to_name(result));
+        } else {
+            ESP_LOGI(TAG, "USB flash detected: VID=%04x PID=%04x sectors=%lu size=%lu",
+                     static_cast<unsigned>(info.idVendor), static_cast<unsigned>(info.idProduct),
+                     static_cast<unsigned long>(info.sector_count),
+                     static_cast<unsigned long>(info.sector_size));
+        }
+
+        esp_vfs_fat_mount_config_t mount_config{};
+        mount_config.format_if_mount_failed = false;
+        mount_config.max_files = 8;
+        mount_config.allocation_unit_size = 16 * 1024;
+        msc_host_vfs_handle_t vfs = nullptr;
+        const esp_err_t mount_result = msc_host_vfs_register(
+            device, USB_MOUNT_POINT, &mount_config, &vfs);
+        if (mount_result != ESP_OK) {
+            ESP_LOGE(TAG, "Cannot mount USB flash at %s (use FAT32): %s",
+                     USB_MOUNT_POINT, esp_err_to_name(mount_result));
+            const esp_err_t uninstall_result = msc_host_uninstall_device(device);
+            if (uninstall_result != ESP_OK) {
+                ESP_LOGE(TAG, "Cannot release unmounted USB drive: %s",
+                         esp_err_to_name(uninstall_result));
+            }
+            return;
+        }
+        usb_device = device;
+        usb_vfs = vfs;
+        usb_storage_available.store(true);
+        ESP_LOGI(TAG, "USB flash mounted for assistant assets at %s", USB_MOUNT_POINT);
+        lock.unlock();
+        notify_card_state(DeviceStorage::speech_models_ready(), ESP_OK);
+        return;
+    }
+
+    if (event->event == msc_host_event_t::MSC_DEVICE_DISCONNECTED &&
+        event->device.handle == usb_device) {
+        usb_storage_available.store(false);
+        if (usb_vfs != nullptr) {
+            const esp_err_t result = msc_host_vfs_unregister(usb_vfs);
+            if (result != ESP_OK) {
+                ESP_LOGE(TAG, "Cannot unmount disconnected USB flash: %s", esp_err_to_name(result));
+            }
+            usb_vfs = nullptr;
+        }
+        if (usb_device != nullptr) {
+            const esp_err_t result = msc_host_uninstall_device(usb_device);
+            if (result != ESP_OK) {
+                ESP_LOGE(TAG, "Cannot release disconnected USB drive: %s", esp_err_to_name(result));
+            }
+            usb_device = nullptr;
+        }
+        ESP_LOGW(TAG, "USB flash disconnected");
+        lock.unlock();
+        notify_card_state(DeviceStorage::speech_models_ready(), ESP_ERR_NOT_FOUND);
+    }
+}
+
+void notify_card_state(bool models_ready, esp_err_t reason) {
+    const int state = models_ready ? 1 : 0;
     if (state == last_notified_state) return;
     last_notified_state = state;
-    const char* title = inserted ? "SD MODELS READY" : "SD MODELS NOT FOUND";
+    const char* title = models_ready ? "OFFLINE MODELS READY" : "OFFLINE MODELS NOT FOUND";
     char detail[48]{};
     std::snprintf(detail, sizeof(detail), "%s",
-                  inserted ? "FLASH MEMORY READY" : esp_err_to_name(reason));
+                  models_ready ? "SPEECH MODELS AVAILABLE" : esp_err_to_name(reason));
     const char* items[] = {
-        inserted ? "Offline speech models detected" : "Built-in memory ready; SD models unavailable",
+        models_ready ? "Offline speech models detected" : "Prepare FAT32 SD or USB with models",
     };
     const esp_err_t display_result = DeviceDisplay::set_dashboard(
-        "home", title, detail, items, 1, 0, 0, 0, 0, 0, inserted ? "✅" : "⚠️", 1500);
+        "home", title, detail, items, 1, 0, 0, 0, 0, 0,
+        models_ready ? "✅" : "⚠️", 1500);
     if (display_result != ESP_OK) {
         ESP_LOGW(TAG, "Could not show card status: %s", esp_err_to_name(display_result));
     }
     const esp_err_t sound_result = AudioI2S::queue_sound_effect(
-        inserted ? "notification" : "error");
+        models_ready ? "notification" : "error");
     if (sound_result != ESP_OK) {
         ESP_LOGW(TAG, "Could not play card status tone: %s", esp_err_to_name(sound_result));
-    }
-    if (inserted) {
-        const esp_err_t prompt_result = DeviceStorage::play_wav("sd_inserted.wav");
-        if (prompt_result != ESP_OK && prompt_result != ESP_ERR_NOT_FOUND) {
-            ESP_LOGW(TAG, "SD insertion voice prompt failed: %s", esp_err_to_name(prompt_result));
-        }
     }
 }
 
@@ -266,7 +388,7 @@ void card_monitor_task(void*) {
             }
             xSemaphoreGive(storage_mutex);
         }
-        notify_card_state(inserted, card_result);
+        notify_card_state(DeviceStorage::speech_models_ready(), card_result);
         vTaskDelay(CARD_POLL_PERIOD);
     }
 }
@@ -337,6 +459,62 @@ esp_err_t append_file_locked(const char* relative_path, const char* text) {
     return success && close_result == 0 ? ESP_OK : ESP_FAIL;
 }
 
+esp_err_t list_file_locked(const char* relative_path, char (*items)[64],
+                           size_t maximum, size_t* count, size_t* total_count) {
+    if (!safe_relative_path(relative_path) || items == nullptr || maximum == 0 ||
+        count == nullptr || total_count == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *count = 0;
+    *total_count = 0;
+    if (!local_storage_available.load()) return ESP_ERR_INVALID_STATE;
+
+    char path[128]{};
+    const int written = std::snprintf(path, sizeof(path), "/local/%s", relative_path);
+    if (written < 0 || static_cast<size_t>(written) >= sizeof(path)) return ESP_ERR_INVALID_SIZE;
+    FILE* file = std::fopen(path, "r");
+    if (file == nullptr) return errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
+
+    char line[128]{};
+    while (std::fgets(line, sizeof(line), file) != nullptr) {
+        line[std::strcspn(line, "\r\n")] = '\0';
+        if (line[0] == '\0') continue;
+        if (*count < maximum) {
+            std::snprintf(items[*count], 64, "%.63s", line);
+            ++*count;
+        }
+        ++*total_count;
+    }
+    const bool read_failed = std::ferror(file) != 0;
+    std::fclose(file);
+    if (read_failed) return ESP_FAIL;
+    return *total_count == 0 ? ESP_ERR_NOT_FOUND : ESP_OK;
+}
+
+FILE* open_asset_file_locked(const char* relative_path, const char* mode) {
+    if (!safe_relative_path(relative_path) ||
+        (std::strcmp(mode, "r") != 0 && std::strcmp(mode, "rb") != 0)) {
+        return nullptr;
+    }
+    char path[160]{};
+    constexpr const char* roots[] = {LOCAL_MOUNT_POINT, MOUNT_POINT, USB_MOUNT_POINT};
+    int last_error = ENOENT;
+    for (const char* root : roots) {
+        if ((std::strcmp(root, LOCAL_MOUNT_POINT) == 0 && !local_storage_available.load()) ||
+            (std::strcmp(root, MOUNT_POINT) == 0 && !card_available.load()) ||
+            (std::strcmp(root, USB_MOUNT_POINT) == 0 && !usb_storage_available.load())) {
+            continue;
+        }
+        const int written = std::snprintf(path, sizeof(path), "%s/%s", root, relative_path);
+        if (written < 0 || static_cast<size_t>(written) >= sizeof(path)) continue;
+        FILE* file = std::fopen(path, mode);
+        if (file != nullptr) return file;
+        if (errno != ENOENT) last_error = errno;
+    }
+    errno = last_error;
+    return nullptr;
+}
+
 } // namespace
 
 namespace DeviceStorage {
@@ -373,18 +551,53 @@ bool available() {
 }
 
 bool speech_models_ready() {
-    if (!card_available.load() || storage_mutex == nullptr ||
-        xSemaphoreTake(storage_mutex, pdMS_TO_TICKS(250)) != pdTRUE) {
-        return false;
+    char path[48]{};
+    return speech_models_root(path, sizeof(path)) == ESP_OK;
+}
+
+esp_err_t speech_models_root(char* path, size_t capacity) {
+    if (path == nullptr || capacity == 0) return ESP_ERR_INVALID_ARG;
+    path[0] = '\0';
+    if (storage_mutex == nullptr || xSemaphoreTake(storage_mutex, pdMS_TO_TICKS(250)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
     }
-    struct stat wake_info{};
-    struct stat command_info{};
-    struct stat fst_info{};
-    const bool ready = stat("/sd/models/wn10_en_heybuddy/_MODEL_INFO_", &wake_info) == 0 &&
-        stat("/sd/models/mn7_en/_MODEL_INFO_", &command_info) == 0 &&
-        stat("/sd/models/fst/commands_en.txt", &fst_info) == 0;
+
+    const char* root = nullptr;
+    if (card_available.load() && model_assets_ready("/sd/models")) {
+        root = "/sd/models";
+    } else if (usb_storage_available.load() && model_assets_ready("/usb/models")) {
+        root = "/usb/models";
+    }
+    if (root == nullptr) {
+        xSemaphoreGive(storage_mutex);
+        return ESP_ERR_NOT_FOUND;
+    }
+    const int written = std::snprintf(path, capacity, "%s", root);
     xSemaphoreGive(storage_mutex);
-    return ready;
+    if (written < 0 || static_cast<size_t>(written) >= capacity) {
+        path[0] = '\0';
+        return ESP_ERR_INVALID_SIZE;
+    }
+    return ESP_OK;
+}
+
+esp_err_t start_usb_msc() {
+    if (storage_mutex == nullptr) return ESP_ERR_INVALID_STATE;
+    msc_host_driver_config_t config{};
+    config.create_backround_task = false;
+    config.callback = on_usb_msc_event;
+    const esp_err_t result = msc_host_install(&config);
+    if (result == ESP_OK) {
+        usb_msc_driver_installed.store(true);
+        ESP_LOGI(TAG, "USB mass-storage host ready");
+    }
+    return result;
+}
+
+esp_err_t poll_usb_msc_events(uint32_t timeout_ms) {
+    if (!usb_msc_driver_installed.load()) return ESP_OK;
+    const esp_err_t result = msc_host_handle_events(pdMS_TO_TICKS(timeout_ms));
+    return result == ESP_ERR_TIMEOUT ? ESP_OK : result;
 }
 
 esp_err_t save_backend_snapshot(const char* json, size_t length) {
@@ -557,6 +770,30 @@ esp_err_t append_todo(const char* text) {
     return result;
 }
 
+esp_err_t list_todos(char (*items)[64], size_t maximum, size_t* count, size_t* total_count) {
+    if (items == nullptr || maximum == 0 || count == nullptr || total_count == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (storage_mutex == nullptr || xSemaphoreTake(storage_mutex, pdMS_TO_TICKS(500)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    const esp_err_t result = list_file_locked("todos.txt", items, maximum, count, total_count);
+    xSemaphoreGive(storage_mutex);
+    return result;
+}
+
+esp_err_t list_notes(char (*items)[64], size_t maximum, size_t* count, size_t* total_count) {
+    if (items == nullptr || maximum == 0 || count == nullptr || total_count == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (storage_mutex == nullptr || xSemaphoreTake(storage_mutex, pdMS_TO_TICKS(500)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    const esp_err_t result = list_file_locked("notes.txt", items, maximum, count, total_count);
+    xSemaphoreGive(storage_mutex);
+    return result;
+}
+
 esp_err_t append_schedule(const char* text) {
     if (text == nullptr) return ESP_ERR_INVALID_ARG;
     if (storage_mutex == nullptr || xSemaphoreTake(storage_mutex, pdMS_TO_TICKS(500)) != pdTRUE) {
@@ -573,11 +810,7 @@ esp_err_t knowledge_terms(char (*terms)[KNOWLEDGE_TERM_LENGTH], size_t maximum, 
     if (storage_mutex == nullptr || xSemaphoreTake(storage_mutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
-    if (!local_storage_available.load()) {
-        xSemaphoreGive(storage_mutex);
-        return ESP_ERR_INVALID_STATE;
-    }
-    FILE* index_file = std::fopen("/local/kb_index.csv", "r");
+    FILE* index_file = open_asset_file_locked("kb_index.csv", "r");
     if (index_file == nullptr) {
         xSemaphoreGive(storage_mutex);
         return errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
@@ -623,12 +856,7 @@ esp_err_t search_knowledge(const char* query, char* answer, size_t answer_capaci
     if (storage_mutex == nullptr || xSemaphoreTake(storage_mutex, pdMS_TO_TICKS(1500)) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
-    if (!local_storage_available.load()) {
-        xSemaphoreGive(storage_mutex);
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    FILE* index_file = std::fopen("/local/kb_index.csv", "r");
+    FILE* index_file = open_asset_file_locked("kb_index.csv", "r");
     if (index_file == nullptr) {
         xSemaphoreGive(storage_mutex);
         return errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
@@ -669,9 +897,7 @@ esp_err_t search_knowledge(const char* query, char* answer, size_t answer_capaci
         return ESP_ERR_NOT_FOUND;
     }
 
-    char document_path[128]{};
-    std::snprintf(document_path, sizeof(document_path), "/local/%s", best_path);
-    FILE* document = std::fopen(document_path, "r");
+    FILE* document = open_asset_file_locked(best_path, "r");
     if (document == nullptr) {
         xSemaphoreGive(storage_mutex);
         return ESP_ERR_NOT_FOUND;
@@ -703,13 +929,13 @@ esp_err_t play_wav(const char* filename) {
     if (storage_mutex == nullptr || xSemaphoreTake(storage_mutex, pdMS_TO_TICKS(500)) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
-    if (!local_storage_available.load()) {
+    char relative_path[96]{};
+    const int path_length = std::snprintf(relative_path, sizeof(relative_path), "audio/%s", filename);
+    if (path_length < 0 || static_cast<size_t>(path_length) >= sizeof(relative_path)) {
         xSemaphoreGive(storage_mutex);
-        return ESP_ERR_INVALID_STATE;
+        return ESP_ERR_INVALID_SIZE;
     }
-    char path[96]{};
-    std::snprintf(path, sizeof(path), "/local/audio/%s", filename);
-    FILE* file = std::fopen(path, "rb");
+    FILE* file = open_asset_file_locked(relative_path, "rb");
     if (file == nullptr) {
         const esp_err_t result = errno == ENOENT ? ESP_ERR_NOT_FOUND : ESP_FAIL;
         xSemaphoreGive(storage_mutex);

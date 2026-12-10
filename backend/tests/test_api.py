@@ -32,6 +32,63 @@ def test_health_endpoint(tmp_path) -> None:
         assert client.get("/api/v1/health").json() == {"status": "ok"}
 
 
+def test_dashboard_chat_includes_buddy_persona_and_opt_in_preferences(tmp_path, monkeypatch) -> None:
+    from app.api import ai as ai_api
+    from app.core.security import issue_access_token
+    from app.models import User, VoiceLearningProfile
+    from app.services.ai.providers import AIResult
+    from app.services.assistant.personalization import BUDDY_PERSONA_INSTRUCTIONS
+
+    captured_messages: list[dict[str, str]] = []
+
+    class FakeProvider:
+        async def complete(self, messages, model):
+            captured_messages.extend(messages)
+            return AIResult("Hello!", {}, model)
+
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'chat-persona.db'}",
+        device_token="device-test",
+        simulator_token="sim-test",
+        allowed_origins=(),
+        max_audio_frame_bytes=4096,
+        vad_rms_threshold=450,
+        vad_end_silence_ms=900,
+        auth_signing_secret="test-signing-secret-that-is-long-enough",
+        bootstrap_admin_username="admin",
+        bootstrap_admin_password="test-password-that-is-long",
+        default_ai_provider="ollama",
+        ai_model="test-model",
+    )
+    monkeypatch.setitem(ai_api.PROVIDERS, "ollama", FakeProvider())
+
+    with TestClient(create_app(settings)) as client:
+        with client.app.state.db_factory() as db:
+            owner = db.query(User).filter(User.username == "admin").one()
+            db.add(VoiceLearningProfile(
+                user_id=owner.id,
+                enabled=True,
+                interaction_count=1,
+                mean_words=5,
+                language_counts={"en": 1},
+            ))
+            db.commit()
+            token = issue_access_token(
+                owner.id, owner.username, settings.auth_signing_secret,
+                settings.access_token_minutes * 60,
+            )
+        response = client.post(
+            "/api/v1/ai/chat",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"message": "Help me plan my day"},
+        )
+
+    assert response.status_code == 200
+    system_prompt = captured_messages[0]["content"]
+    assert BUDDY_PERSONA_INSTRUCTIONS in system_prompt
+    assert "brief requests" in system_prompt
+
+
 def test_websocket_requires_auth_and_device_hello(tmp_path) -> None:
     settings = Settings(
         database_url=f"sqlite:///{tmp_path / 'test.db'}",
@@ -69,10 +126,14 @@ def test_firmware_boot_hello_triggers_one_boot_greeting(tmp_path, monkeypatch) -
 
     greeted = threading.Event()
 
+    def missing_wake_assets(*_args, **_kwargs):
+        raise device_websocket.WakeWordUnavailable("melspectrogram.onnx is missing")
+
     async def fake_greeting(*_args) -> None:
         greeted.set()
 
     monkeypatch.setattr(device_websocket, "speak_online_greeting", fake_greeting)
+    monkeypatch.setattr(device_websocket, "WakeWordDetector", missing_wake_assets)
     settings = Settings(
         database_url=f"sqlite:///{tmp_path / 'boot-greeting.db'}",
         device_token="device-test",
@@ -84,6 +145,7 @@ def test_firmware_boot_hello_triggers_one_boot_greeting(tmp_path, monkeypatch) -
         auth_signing_secret="test-signing-secret-that-is-long-enough",
         bootstrap_admin_username="admin",
         bootstrap_admin_password="test-password-that-is-long",
+        wake_word_model_path="missing-model.onnx",
     )
     with TestClient(create_app(settings)) as client:
         with client.websocket_connect(
@@ -98,6 +160,7 @@ def test_firmware_boot_hello_triggers_one_boot_greeting(tmp_path, monkeypatch) -
                 "type": "device.hello",
                 "payload": {},
             })
+            assert websocket.receive_json()["payload"]["code"] == "wake_word_unavailable"
             assert websocket.receive_json()["type"] == "device.status"
             assert greeted.wait(timeout=1)
 

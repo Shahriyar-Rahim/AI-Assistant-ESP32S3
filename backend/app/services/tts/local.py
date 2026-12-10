@@ -13,7 +13,10 @@ import wave
 from app.services.tts.openai_api import TTSServiceError, resample_pcm
 
 logger = logging.getLogger(__name__)
-_VOICES = {"en": "en-us+f3", "bn": "bn+f3"}
+_VOICES = {
+    "en": {"female": "en-us+f3", "male": "en-us+m3"},
+    "bn": {"female": "bn+f3", "male": "bn+m3"},
+}
 
 
 def _synthesize(text: str, voice: str) -> bytes:
@@ -22,7 +25,7 @@ def _synthesize(text: str, voice: str) -> bytes:
         raise TTSServiceError("eSpeak NG is not installed for local TTS fallback")
     try:
         result = subprocess.run(
-            [executable, "--stdout", "-v", voice, "-p", "60", "-s", "160", text],
+            [executable, "--stdout", "-v", voice, "-p", "60", "-s", "145", text],
             check=False,
             capture_output=True,
             timeout=30,
@@ -40,8 +43,14 @@ def _synthesize(text: str, voice: str) -> bytes:
         raise TTSServiceError("eSpeak NG returned invalid WAV audio") from exc
 
 
-def piper_model_path() -> Path | None:
-    configured = os.getenv("PIPER_VOICE_MODEL", "").strip()
+def piper_model_path(gender: str = "female") -> Path | None:
+    if gender == "male":
+        configured = os.getenv("PIPER_VOICE_MODEL_MALE", "").strip()
+        if not configured:
+            return None
+        path = Path(configured).expanduser()
+        return path if path.is_file() else None
+    configured = os.getenv("PIPER_VOICE_MODEL_FEMALE", os.getenv("PIPER_VOICE_MODEL", "")).strip()
     default = Path(__file__).resolve().parents[3] / "voices" / "en_US-amy-medium.onnx"
     path = Path(configured).expanduser() if configured else default
     return path if path.is_file() else None
@@ -67,16 +76,19 @@ def _synthesize_piper(text: str, model: str) -> bytes:
     return resample_pcm(pcm, rate, 16_000)
 
 
-async def synthesize_local_pcm(text: str, language: str) -> bytes:
+async def synthesize_local_pcm(text: str, language: str, gender: str = "female") -> bytes:
     if not text.strip():
         raise ValueError("TTS text cannot be empty")
-    model = piper_model_path() if language == "en" else None
+    if gender not in {"female", "male"}:
+        raise ValueError("local TTS gender must be female or male")
+    model = piper_model_path(gender) if language == "en" else None
     if model is not None:
         try:
             return await asyncio.to_thread(_synthesize_piper, text, str(model))
         except TTSServiceError as exc:
             logger.warning("Piper unavailable, using eSpeak NG: %s", exc)
-    voice = _VOICES.get(language)
-    if voice is None:
+    voices = _VOICES.get(language)
+    if voices is None:
         raise ValueError("unsupported local TTS language")
+    voice = voices[gender]
     return await asyncio.to_thread(_synthesize, text, voice)

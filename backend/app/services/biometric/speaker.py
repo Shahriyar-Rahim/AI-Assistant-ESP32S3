@@ -96,6 +96,10 @@ def _embedding(audio: bytes):
         embedding = np.asarray(_encoder().embed_utterance(processed), dtype="<f4")
     except BiometricUnavailable:
         raise
+    except ImportError as exc:
+        raise BiometricUnavailable(
+            "install backend/requirements-voice.txt for voice embedding support"
+        ) from exc
     except (ValueError, RuntimeError, OSError) as exc:
         raise BiometricUnavailable("voice embedding model could not process the sample") from exc
     if embedding.ndim != 1 or embedding.size < 10 or not np.isfinite(embedding).all():
@@ -143,7 +147,7 @@ def _decode_profile(encrypted_profile: str) -> tuple[bool, bool, list[tuple[str 
     vector = np.frombuffer(plaintext, dtype="<f4")
     if vector.ndim != 1 or vector.size < 10 or not np.isfinite(vector).all():
         raise BiometricUnavailable("stored voice embedding dimensions are invalid")
-    return True, False, [(None, vector.astype("<f4").tobytes())]
+    return False, False, [(None, vector.astype("<f4").tobytes())]
 
 
 def _encode_profile(

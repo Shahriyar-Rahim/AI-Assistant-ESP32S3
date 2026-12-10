@@ -44,7 +44,12 @@ class Settings:
     stt_language: str = "en"
     tts_provider: str = "openai"
     tts_model: str = "gpt-4o-mini-tts"
-    tts_voice: str = "alloy"
+    tts_voice: str = "nova"
+    tts_instructions: str = (
+        "Speak in a warm, clear adult female voice at a calm, natural pace. "
+        "Pronounce consonants crisply, use short natural pauses, and do not stretch "
+        "the ends of words or add trailing sounds."
+    )
     anti_spoof_model_path: str = ""
     anti_spoof_threshold: float = 0.8
     biometric_mode: str = "enrolled_only"
@@ -93,7 +98,13 @@ class Settings:
         stt_language = os.getenv("STT_LANGUAGE", "en").strip().lower()
         tts_provider = os.getenv("TTS_PROVIDER", "openai").strip().lower()
         tts_model = os.getenv("TTS_MODEL", "gpt-4o-mini-tts").strip()
-        tts_voice = os.getenv("TTS_VOICE", "alloy").strip()
+        tts_voice = os.getenv("TTS_VOICE", "nova").strip()
+        tts_instructions = os.getenv(
+            "TTS_INSTRUCTIONS",
+            "Speak in a warm, clear adult female voice at a calm, natural pace. "
+            "Pronounce consonants crisply, use short natural pauses, and do not stretch "
+            "the ends of words or add trailing sounds.",
+        ).strip()
         anti_spoof_threshold = float(os.getenv("ANTI_SPOOF_THRESHOLD", "0.8"))
         biometric_mode = os.getenv("BIOMETRIC_MODE", "enrolled_only").strip().lower()
         if biometric_mode not in {"enforce", "enrolled_only"}:
@@ -124,6 +135,8 @@ class Settings:
             raise ValueError("TTS_PROVIDER must be 'openai', 'gemini', 'piper' or 'local'")
         if not tts_model:
             raise ValueError("TTS_MODEL cannot be empty")
+        if len(tts_instructions) > 512:
+            raise ValueError("TTS_INSTRUCTIONS cannot exceed 512 characters")
         if tts_provider == "gemini":
             if normalize_voice(tts_voice) is None:
                 raise ValueError("TTS_VOICE must be a supported Gemini voice")
@@ -205,6 +218,7 @@ class Settings:
             tts_provider=tts_provider,
             tts_model=tts_model,
             tts_voice=tts_voice,
+            tts_instructions=tts_instructions,
             anti_spoof_model_path=os.getenv("ANTI_SPOOF_MODEL_PATH", ""),
             anti_spoof_threshold=anti_spoof_threshold,
             biometric_mode=biometric_mode,

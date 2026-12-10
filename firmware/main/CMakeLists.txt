@@ -3,7 +3,6 @@ idf_component_register(
         "main.cpp" 
         "audio_i2s.cpp" 
         "device_network.cpp" 
-        "device_miner.cpp"
         "device_display.cpp"  
         "device_games.cpp" 
         "device_schedule.cpp" 
@@ -16,6 +15,7 @@ idf_component_register(
     REQUIRES 
         mdns
         usb_host_uvc 
+        usb_host_msc
         usb 
         esp-tls 
         esp_timer 

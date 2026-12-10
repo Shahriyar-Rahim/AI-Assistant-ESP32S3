@@ -17,8 +17,6 @@ struct PcmBlock {
 esp_err_t initialize();
 esp_err_t play_startup_sound(uint32_t duration_ms = 1000);
 esp_err_t set_capture_enabled(bool enabled);
-esp_err_t pause_playback();
-esp_err_t resume_playback();
 esp_err_t set_local_capture_enabled(bool enabled);
 esp_err_t set_volume(unsigned percent);
 bool playback_active();

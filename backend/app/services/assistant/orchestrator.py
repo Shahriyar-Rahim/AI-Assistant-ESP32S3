@@ -43,7 +43,10 @@ from app.services.assistant.device_games import route_device_game
 from app.services.assistant.setup_commands import route_setup_command
 from app.services.vision import commands as vision_commands
 from app.services.assistant.personalization import (
+    BUDDY_PERSONA_INSTRUCTIONS,
+    PersonalizationUnavailable,
     learned_instructions,
+    record_interaction,
 )
 from app.services.assistant import private_memory
 from app.services.audio.verification import ReplayGuard, verify_command_audio
@@ -67,7 +70,7 @@ logger = logging.getLogger(__name__)
 _REPLAY_GUARDS: dict[str, ReplayGuard] = {}
 MAX_COMMAND_BYTES = 16_000 * 2 * 20
 TTS_CHUNK_BYTES = 320 * 2
-TTS_LEAD_SECONDS = 0.5
+TTS_LEAD_SECONDS = 0.75
 TTS_SAMPLE_RATE = 16_000
 
 
@@ -138,6 +141,11 @@ async def _ai_fallback(
         return "I could not match that request to a safe available action.", None
     action_schemas = ACTION_REGISTRY.schemas()
     personalization = learned_instructions(application.state.db_factory, user_id=user_id)
+    user_name = await asyncio.to_thread(local_brain.user_name, application.state.db_factory, user_id)
+    if user_name:
+        personalization = (
+            f"{personalization}\nAddress the user as {user_name} occasionally, but not in every reply."
+        ).strip()
     game_context = await asyncio.to_thread(game_history.prompt_context, application.state.db_factory, user_id)
     if game_context:
         personalization = f"{personalization}\n{game_context}".strip()
@@ -149,7 +157,7 @@ async def _ai_fallback(
         f" Current UTC date and time: {datetime.now(timezone.utc).isoformat()}."
     )
     messages = [
-        {"role": "system", "content": f"{system_prompt}\n{personalization}\n{prompt}\n"
+        {"role": "system", "content": f"{system_prompt}\n{BUDDY_PERSONA_INSTRUCTIONS}\n{personalization}\n{prompt}\n"
          "Replies are spoken aloud on a small speaker: write plain sentences, at most three, with no markdown, "
          "asterisks, bullet points, emoji, code or URLs."},
         {"role": "user", "content": transcript},
@@ -321,6 +329,28 @@ def _volume_number(text: str) -> int | None:
 
 
 async def _resolve(application, device_id: str, user_id: str, transcript: str, websocket=None) -> str:
+    requested_gender = _requested_voice_gender(transcript)
+    if requested_gender is not None or _is_voice_change_request(transcript):
+        if requested_gender is None:
+            current_gender = await asyncio.to_thread(_device_voice_gender, application, device_id)
+            requested_gender = "female" if current_gender == "male" else "male"
+        saved = await asyncio.to_thread(
+            _set_device_voice_gender,
+            application.state.db_factory,
+            device_id,
+            requested_gender,
+        )
+        if not saved:
+            return "I couldn't save that voice choice because this device is not registered."
+        await asyncio.to_thread(_audit, application, device_id, "voice.preference", "success", {
+            "user_id": user_id,
+            "gender": requested_gender,
+        })
+        logger.info("Voice selection updated for device %s: %s", device_id, requested_gender)
+        return (
+            f"Done. I'm using a warm {requested_gender} voice now. "
+            "You can ask me to switch to the other voice any time."
+        )
     if websocket is not None:
         followup = await route_alarm_followup(application, device_id, user_id, transcript)
         if followup is not None:
@@ -535,15 +565,76 @@ async def _send_json(websocket, device_id: str, message_type: str, payload: dict
     })
 
 
+def _requested_voice_gender(transcript: str) -> str | None:
+    lowered = local_brain.normalize(transcript)
+    if not re.search(r"\b(?:switch|change|use|set|talk|speak|want|give|make)\b", lowered):
+        return None
+    if re.search(r"\b(?:female|feminine|woman|girl|lady)\b", lowered):
+        return "female"
+    if re.search(r"\b(?:male|masculine|man|boy|guy)\b", lowered):
+        return "male"
+    return None
+
+
+def _is_voice_change_request(transcript: str) -> bool:
+    lowered = local_brain.normalize(transcript)
+    return bool(
+        re.search(r"\b(?:switch|change|use|set|talk|speak|want|give|make)\b", lowered)
+        and re.search(r"\b(?:voice|sound)\b", lowered)
+    )
+
+
+def _set_device_voice_gender(db_factory, device_id: str, gender: str) -> bool:
+    with db_factory() as db:
+        device = db.get(Device, device_id)
+        if device is None:
+            return False
+        config = dict(device.config or {})
+        config["assistant_voice_gender"] = gender
+        device.config = config
+        db.commit()
+    return True
+
+
+def _device_voice_gender(application, device_id: str) -> str | None:
+    db_factory = getattr(application.state, "db_factory", None)
+    if db_factory is None:
+        return None
+    with db_factory() as db:
+        device = db.get(Device, device_id)
+        gender = (device.config or {}).get("assistant_voice_gender") if device is not None else None
+    return gender if gender in {"female", "male"} else None
+
+
+def _tts_voice_for_gender(settings, gender: str | None) -> str:
+    if gender is None:
+        return settings.tts_voice
+    if settings.tts_provider == "gemini":
+        return "Kore" if gender == "female" else "Charon"
+    return "nova" if gender == "female" else "onyx"
+
+
+def _tts_instructions_for_gender(settings, gender: str | None) -> str:
+    instructions = getattr(settings, "tts_instructions", "")
+    if gender == "male":
+        return re.sub(r"\bfemale\b", "male", instructions, flags=re.IGNORECASE)
+    return instructions
+
+
 async def _speak(application, websocket, device_id: str, text: str) -> None:
     text = clean_for_speech(text, 1000)
     if not text:
         return
     await _send_json(websocket, device_id, "assistant.response", {"text": text})
     settings = application.state.settings
+    voice_gender = await asyncio.to_thread(_device_voice_gender, application, device_id)
     if settings.tts_provider == "local":
         try:
-            pcm = await synthesize_local_pcm(text, settings.stt_language)
+            pcm = (
+                await synthesize_local_pcm(text, settings.stt_language, voice_gender)
+                if voice_gender is not None
+                else await synthesize_local_pcm(text, settings.stt_language)
+            )
         except TTSServiceError as local_error:
             logger.warning("Local voice response TTS unavailable for device %s: %s", device_id, local_error)
             await _send_json(websocket, device_id, "device.error", {
@@ -554,12 +645,23 @@ async def _speak(application, websocket, device_id: str, text: str) -> None:
     else:
         try:
             if settings.tts_provider == "gemini":
-                pcm = await synthesize_gemini_pcm(text, settings.tts_model, settings.tts_voice)
+                pcm = await synthesize_gemini_pcm(
+                    text, settings.tts_model, _tts_voice_for_gender(settings, voice_gender),
+                )
             else:
-                pcm = await synthesize_pcm(text, settings.tts_model, settings.tts_voice)
+                pcm = await synthesize_pcm(
+                    text,
+                    settings.tts_model,
+                    _tts_voice_for_gender(settings, voice_gender),
+                    _tts_instructions_for_gender(settings, voice_gender),
+                )
         except (TTSServiceError, ValueError) as cloud_error:
             try:
-                pcm = await synthesize_local_pcm(text, settings.stt_language)
+                pcm = (
+                    await synthesize_local_pcm(text, settings.stt_language, voice_gender)
+                    if voice_gender is not None
+                    else await synthesize_local_pcm(text, settings.stt_language)
+                )
             except TTSServiceError as local_error:
                 logger.warning(
                     "Voice response TTS unavailable for device %s (cloud: %s; local: %s)",
@@ -694,26 +796,108 @@ def _stop_owner_voice_training(application, user_id: str) -> None:
         db.commit()
 
 
-def _append_training_voice_sample(application, user_id: str, pcm: bytes) -> dict[str, int | bool] | None:
+def _disable_owner_voice_recognition(
+    application,
+    user_id: str,
+) -> tuple[bool, dict[str, int | bool]]:
     with application.state.db_factory() as db:
         enrollment = db.get(VoiceEnrollment, user_id)
         if enrollment is None:
-            return None
+            return False, voice_profile_status(None)
         current = enrollment.encrypted_embedding
-    updated = append_enrollment_sample(_wav(pcm), current)
-    if updated is None:
-        return None
-    with application.state.db_factory() as db:
-        enrollment = db.get(VoiceEnrollment, user_id)
-        if enrollment is None or enrollment.encrypted_embedding != current:
-            return None
+        status = voice_profile_status(current)
+        if not status["active"]:
+            return False, status
+        updated = set_voice_recognition_active(current, False)
         enrollment.encrypted_embedding = updated
         db.commit()
-    return voice_profile_status(updated)
+    return True, voice_profile_status(updated)
+
+
+def _learn_owner_voice_sample(application, user_id: str, device_id: str, pcm: bytes) -> None:
+    try:
+        with application.state.db_factory() as db:
+            enrollment = db.get(VoiceEnrollment, user_id)
+            if enrollment is None:
+                encrypted = create_training_profile()
+                enrollment = VoiceEnrollment(
+                    user_id=user_id,
+                    encrypted_embedding=encrypted,
+                    model_name="resemblyzer-voice-encoder",
+                )
+                db.add(enrollment)
+                db.commit()
+            else:
+                status = voice_profile_status(enrollment.encrypted_embedding)
+                if status["active"]:
+                    return
+                if not status["training"]:
+                    enrollment.encrypted_embedding = set_voice_training_mode(
+                        enrollment.encrypted_embedding, True,
+                    )
+                    db.commit()
+                encrypted = enrollment.encrypted_embedding
+
+        updated = append_enrollment_sample(_wav(pcm), encrypted)
+    except BiometricUnavailable:
+        logger.warning(
+            "Could not learn a voice sample for user %s; install backend/requirements-voice.txt "
+            "and check the voice model assets",
+            user_id,
+            exc_info=True,
+        )
+        return
+    except ValueError as exc:
+        logger.debug("Voice sample for user %s was not suitable for learning: %s", user_id, exc)
+        return
+    if updated is None:
+        return
+
+    with application.state.db_factory() as db:
+        enrollment = db.get(VoiceEnrollment, user_id)
+        if enrollment is None or enrollment.encrypted_embedding != encrypted:
+            return
+        enrollment.encrypted_embedding = updated
+        db.commit()
+    status = voice_profile_status(updated)
+    _audit(application, device_id, "voice.training", "sample_added", {
+        "user_id": user_id,
+        "samples": status["sample_count"],
+        "training_days": status["training_days"],
+        "source": "automatic",
+    })
+
+
+def _schedule_owner_voice_learning(
+    application,
+    user_id: str,
+    device_id: str,
+    pcm: bytes,
+) -> None:
+    task = asyncio.create_task(asyncio.to_thread(
+        _learn_owner_voice_sample, application, user_id, device_id, pcm,
+    ))
+    tasks: set[asyncio.Task] = application.state.voice_learning_tasks
+    tasks.add(task)
+
+    def finish(completed: asyncio.Task) -> None:
+        tasks.discard(completed)
+        if completed.cancelled():
+            return
+        error = completed.exception()
+        if error is not None:
+            logger.error(
+                "Automatic voice learning failed for user %s",
+                user_id,
+                exc_info=(type(error), error, error.__traceback__),
+            )
+
+    task.add_done_callback(finish)
 
 
 def _voice_training_command(transcript: str) -> str | None:
-    normalized = re.sub(r"[^a-z0-9 ]", " ", transcript.casefold())
+    normalized = transcript.casefold().replace("'", "").replace("’", "")
+    normalized = re.sub(r"[^a-z0-9 ]", " ", normalized)
     normalized = " ".join(normalized.split())
     if normalized in {
         "hey lets train you to learn my voice",
@@ -728,8 +912,20 @@ def _voice_training_command(transcript: str) -> str | None:
         "activate my voice recognition",
         "turn on voice recognition",
         "enable voice recognition",
+        "use voice security",
+        "turn on voice security",
+        "enable voice security",
     }:
         return "activate"
+    if normalized in {
+        "disable voice recognition",
+        "turn off voice recognition",
+        "stop voice recognition",
+        "disable voice security",
+        "turn off voice security",
+        "stop voice security",
+    }:
+        return "deactivate"
     if normalized in {"cancel voice training", "stop voice training"}:
         return "cancel"
     return None
@@ -745,6 +941,26 @@ async def _transcribe_for_voice_control(application, device_id: str, pcm: bytes)
     except (ValueError, SpeechServiceError, LocalSpeechUnavailable) as exc:
         logger.info("Could not transcribe voice-control phrase from %s: %s", device_id, exc)
         return None
+
+
+async def _handle_voice_security_deactivation(application, websocket, device_id: str, user_id: str) -> None:
+    try:
+        deactivated, _ = await asyncio.to_thread(
+            _disable_owner_voice_recognition, application, user_id,
+        )
+    except BiometricUnavailable as exc:
+        logger.exception("Could not disable voice recognition for %s", device_id)
+        await _speak(application, websocket, device_id, f"Voice recognition could not be disabled: {exc}")
+        return
+    if deactivated:
+        _audit(application, device_id, "voice.recognition", "deactivated", {"user_id": user_id})
+    message = (
+        "Voice security is off. I will continue normally and keep learning your voice."
+        if deactivated else "Voice security is already off."
+    )
+    await _speak(application, websocket, device_id, message)
+    application.state.relisten[device_id] = True
+    go_home_after_reply(application, websocket, device_id)
 
 
 async def process_command_audio(application, websocket, device_id: str, pcm: bytes) -> None:
@@ -764,6 +980,10 @@ async def process_command_audio(application, websocket, device_id: str, pcm: byt
     verification = None
     pretranscribed = None
     if profile_status["active"]:
+        pretranscribed = await _transcribe_for_voice_control(application, device_id, pcm)
+        if pretranscribed is not None and _voice_training_command(pretranscribed[0]) == "deactivate":
+            await _handle_voice_security_deactivation(application, websocket, device_id, user_id)
+            return
         replay_guard = _REPLAY_GUARDS.setdefault(device_id, ReplayGuard())
         verification = await asyncio.to_thread(
             verify_command_audio,
@@ -779,9 +999,10 @@ async def process_command_audio(application, websocket, device_id: str, pcm: byt
         )
     if verification is not None and not verification.accepted:
         if verification.reason in {"speaker_not_verified", "biometric_service_unavailable"}:
-            pretranscribed = await _transcribe_for_voice_control(
-                application, device_id, pcm,
-            )
+            if pretranscribed is None:
+                pretranscribed = await _transcribe_for_voice_control(
+                    application, device_id, pcm,
+                )
             if pretranscribed is not None and _voice_training_command(pretranscribed[0]) == "start":
                 try:
                     status = await asyncio.to_thread(
@@ -800,9 +1021,9 @@ async def process_command_audio(application, websocket, device_id: str, pcm: byt
                     websocket,
                     device_id,
                     "Voice training is on and voice recognition is off for now. "
-                    "Please say a clear natural sentence lasting at least three seconds. "
-                    "I keep each day's encrypted voice pattern without replacing earlier patterns. "
-                    "After seven different training days, say activate voice recognition.",
+                    "You can keep using me normally. I learn a clear natural sentence lasting at least three seconds, "
+                    "at most once per day, and keep each encrypted pattern. "
+                    "After seven different days, say use voice security to activate voice matching.",
                 )
                 application.state.relisten[device_id] = True
                 go_home_after_reply(application, websocket, device_id)
@@ -856,12 +1077,16 @@ async def process_command_audio(application, websocket, device_id: str, pcm: byt
             "detail": "Speech recognition is unavailable or could not process this audio.",
         })
         if application.state.device_games.get(device_id):
-            await _speak(application, websocket, device_id, "Speech recognition is unavailable. Please check the server.")
+            await _speak(application, websocket, device_id, "I didn't catch that. Please try your guess again.")
         else:
             await _send_json(websocket, device_id, "animation.state", {"state": "idle"})
         return
     transcript, stt_metadata = pretranscribed
     training_command = _voice_training_command(transcript)
+    voice_preference_request = (
+        _requested_voice_gender(transcript) is not None
+        or _is_voice_change_request(transcript)
+    )
     if training_command == "start":
         try:
             status = await asyncio.to_thread(_begin_owner_voice_training, application, user_id)
@@ -878,9 +1103,9 @@ async def process_command_audio(application, websocket, device_id: str, pcm: byt
             websocket,
             device_id,
             "Voice training is on and voice recognition is off for now. "
-            "Please say a clear natural sentence lasting at least three seconds. "
-            "I keep each day's encrypted voice pattern without replacing earlier patterns. "
-            "After seven different training days, say activate voice recognition.",
+            "You can keep using me normally. I learn a clear natural sentence lasting at least three seconds, "
+            "at most once per day, and keep each encrypted pattern. "
+            "After seven different days, say use voice security to activate voice matching.",
         )
         application.state.relisten[device_id] = True
         go_home_after_reply(application, websocket, device_id)
@@ -950,6 +1175,9 @@ async def process_command_audio(application, websocket, device_id: str, pcm: byt
         application.state.relisten[device_id] = True
         go_home_after_reply(application, websocket, device_id)
         return
+    if training_command == "deactivate":
+        await _handle_voice_security_deactivation(application, websocket, device_id, user_id)
+        return
     if training_command == "cancel":
         _, status = await asyncio.to_thread(_voice_profile_for_user, application, user_id)
         if status["training"]:
@@ -966,45 +1194,8 @@ async def process_command_audio(application, websocket, device_id: str, pcm: byt
         go_home_after_reply(application, websocket, device_id)
         return
 
-    if profile_status["training"]:
-        try:
-            status = await asyncio.to_thread(
-                _append_training_voice_sample, application, user_id, pcm,
-            )
-        except (BiometricUnavailable, ValueError) as exc:
-            logger.info("Voice training sample was not added for %s: %s", device_id, exc)
-            status = None
-        if status is None:
-            message = (
-                "I could not add that sample. Speak a clear, natural sentence for at least three seconds. "
-                "I add at most one sample per day and never replace older patterns."
-            )
-        else:
-            _audit(application, device_id, "voice.training", "sample_added", {
-                "user_id": user_id,
-                "samples": status["sample_count"],
-                "training_days": status["training_days"],
-            })
-            message = (
-                f"I added today's encrypted voice pattern. I have learned on "
-                f"{status['training_days']} of {MIN_VOICE_TRAINING_DAYS} different days. "
-                "Training remains on; you can continue talking or say cancel voice training."
-            )
-        await _speak(application, websocket, device_id, message)
-        application.state.relisten[device_id] = True
-        go_home_after_reply(application, websocket, device_id)
-        return
-    if not profile_status["active"]:
-        await _speak(
-            application,
-            websocket,
-            device_id,
-            "Voice recognition is off. Say hey let's train you to learn my voice, "
-            "then give me a clear sentence each day for seven days.",
-        )
-        application.state.relisten[device_id] = True
-        go_home_after_reply(application, websocket, device_id)
-        return
+    if not profile_status["active"] and training_command is None and not voice_preference_request:
+        _schedule_owner_voice_learning(application, user_id, device_id, pcm)
 
     game_active = bool(application.state.device_games.get(device_id))
     letter_guess = game_active and bool(re.fullmatch(r"[a-zA-Z][.!?]?", transcript.strip()))
@@ -1037,6 +1228,18 @@ async def process_command_audio(application, websocket, device_id: str, pcm: byt
         "transcript_characters": len(transcript),
         "user_id": user_id,
     })
+    try:
+        await asyncio.to_thread(
+            record_interaction,
+            application.state.db_factory,
+            settings,
+            user_id=user_id,
+            pcm=pcm,
+            transcript=transcript,
+            language=str(stt_metadata.get("language") or settings.stt_language),
+        )
+    except PersonalizationUnavailable as exc:
+        logger.warning("Opt-in voice personalization could not be recorded for %s: %s", user_id, exc)
     if (
         verification is not None
         and verification.confidence is not None
@@ -1059,17 +1262,20 @@ async def process_command_audio(application, websocket, device_id: str, pcm: byt
         "text": transcript,
         "language": stt_metadata["language"],
     })
-    reply = await asyncio.to_thread(
-        private_memory.route, application.state.db_factory, settings, user_id, transcript,
-    )
-    if reply == "I couldn't find that in your private facts.":
-        semantic = await private_memory.semantic_recall(
-            application.state.db_factory, settings, user_id, transcript,
-        )
-        if semantic is not None:
-            reply = semantic
-    if reply is None:
+    if voice_preference_request:
         reply = await _resolve(application, device_id, user_id, transcript, websocket)
+    else:
+        reply = await asyncio.to_thread(
+            private_memory.route, application.state.db_factory, settings, user_id, transcript,
+        )
+        if reply == "I couldn't find that in your private facts.":
+            semantic = await private_memory.semantic_recall(
+                application.state.db_factory, settings, user_id, transcript,
+            )
+            if semantic is not None:
+                reply = semantic
+        if reply is None:
+            reply = await _resolve(application, device_id, user_id, transcript, websocket)
     application.state.wake_briefings.pop(device_id, None)
     _audit(application, device_id, "voice.response", "success", {"user_id": user_id})
     await _speak(application, websocket, device_id, reply)

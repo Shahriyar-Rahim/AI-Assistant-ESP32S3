@@ -222,7 +222,11 @@ def small_talk(transcript: str, user_name: str | None = None) -> str | None:
     if re.search(r"^(?:hi|hello|hey|yo|good (?:morning|afternoon|evening))\b", lowered) and len(lowered.split()) <= 4:
         return f"Hello{who}! What can I do for you?"
     if re.search(r"\bhow are you\b|\bhow(?:'s| is) it going\b", lowered):
-        return "I'm doing great and happy to chat. How can I help?"
+        return "I'm here and glad to chat. I don't feel things like a person, but I can listen and respond with care. How are you doing?"
+    if re.search(r"\b(?:i feel|i am|i'm)\s+(?:sad|upset|down|lonely|frustrated|worried)\b", lowered):
+        return "I'm sorry things feel difficult right now. I'm here to listen; would you like to tell me what's going on?"
+    if re.search(r"\b(?:i feel|i am|i'm)\s+(?:happy|great|excited|proud|good)\b", lowered):
+        return "That's lovely to hear. What has been the best part of your day?"
     if re.search(r"\b(?:thanks|thank you|cheers)\b", lowered):
         return "You're welcome!"
     if re.search(r"\bwho are you\b|\bwhat(?:'s| is) your name\b", lowered):

@@ -26,7 +26,9 @@ esp_err_t set_game_view(const GameView &view) {
 esp_err_t clear_game_view() { return ESP_OK; }
 esp_err_t set_state(const char *) { return ESP_OK; }
 esp_err_t set_dashboard(const char *, const char *, const char *, const char *const *, size_t,
-                        uint16_t, uint16_t, uint16_t, uint16_t, uint16_t, const char *) { return ESP_OK; }
+                        uint16_t, uint16_t, uint16_t, uint16_t, uint16_t, const char *, uint32_t) {
+    return ESP_OK;
+}
 }
 
 int main()
@@ -40,8 +42,30 @@ int main()
     assert(reply.active && std::strstr(reply.speech, "rolled a 6"));
     DeviceGames::input("what time is it", reply);
     assert(!reply.handled && reply.active);
+    DeviceGames::input("cancel timer", reply);
+    assert(!reply.handled && reply.active);
     DeviceGames::stop(reply);
     assert(!reply.active && reply.outcome[0] == '\0');
+
+    sequence_random = true;
+    sequence_value = 0;
+    DeviceGames::start("trivia", "normal", reply);
+    sequence_random = false;
+    assert(reply.active);
+    DeviceGames::input("pass this question", reply);
+    assert(reply.active && !reply.finished && std::strstr(reply.speech, "Question passed"));
+    assert(std::strcmp(DeviceDisplay::last_game_view.title, "TRIVIA 2/5") == 0);
+    DeviceGames::input("close the game", reply);
+    assert(!reply.active);
+
+    sequence_random = true;
+    sequence_value = 0;
+    DeviceGames::start("word_association", "normal", reply);
+    sequence_random = false;
+    DeviceGames::input("pass", reply);
+    assert(reply.active && std::strstr(reply.speech, "Turn passed"));
+    assert(std::strstr(DeviceDisplay::last_game_view.status, "TURN 2 OF"));
+    DeviceGames::stop(reply);
 
     DeviceGames::start("roulette", "normal", reply);
     for (unsigned number = 0; number <= 36; ++number)

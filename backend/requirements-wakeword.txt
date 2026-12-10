@@ -1,5 +1,5 @@
 # -r requirements.txt
---no-deps openwakeword>=0.6,<1
+openwakeword>=0.6,<1
 onnxruntime>=1.18,<2
 numpy>=1.26,<3
 faster-whisper>=1.1,<2

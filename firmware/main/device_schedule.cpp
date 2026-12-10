@@ -1,5 +1,6 @@
 #include "device_schedule.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -8,6 +9,7 @@
 #include "audio_i2s.h"
 #include "device_display.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -40,19 +42,52 @@ namespace
         Item items[MAX_ITEMS];
     };
 
+    struct RuntimeItem
+    {
+        Item item{};
+        int64_t due_us = 0;
+        bool used = false;
+    };
+
     Store store{};
+    RuntimeItem runtime_items[8]{};
     SemaphoreHandle_t store_lock = nullptr;
     DeviceSchedule::ReportFired report_fired = nullptr;
+    uint32_t next_local_id = 1;
 
-    void persist_locked()
+    void make_local_id(char* output, size_t capacity)
+    {
+        const uint32_t token = static_cast<uint32_t>(esp_timer_get_time()) ^ next_local_id++;
+        std::snprintf(output, capacity, "local-%08lx", static_cast<unsigned long>(token));
+    }
+
+    void compact_store_locked()
+    {
+        uint32_t retained = 0;
+        for (uint32_t index = 0; index < store.count; ++index)
+        {
+            const Item& item = store.items[index];
+            if (item.fired && item.reported)
+                continue;
+            if (retained != index)
+                store.items[retained] = item;
+            ++retained;
+        }
+        store.count = retained;
+    }
+
+    esp_err_t persist_locked()
     {
         nvs_handle_t handle;
-        if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle) != ESP_OK)
-            return;
+        esp_err_t result = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+        if (result != ESP_OK)
+            return result;
         const size_t size = sizeof(uint32_t) + store.count * sizeof(Item);
-        if (nvs_set_blob(handle, NVS_KEY, &store, size) == ESP_OK)
-            nvs_commit(handle);
+        result = nvs_set_blob(handle, NVS_KEY, &store, size);
+        if (result == ESP_OK)
+            result = nvs_commit(handle);
         nvs_close(handle);
+        return result;
     }
 
     void load()
@@ -91,8 +126,6 @@ namespace
         {
             vTaskDelay(pdMS_TO_TICKS(1000));
             const int64_t now = static_cast<int64_t>(time(nullptr));
-            if (now < VALID_TIME_FLOOR)
-                continue;
 
             Item due{};
             bool has_due = false;
@@ -102,9 +135,11 @@ namespace
                 for (uint32_t index = 0; index < store.count; ++index)
                 {
                     Item &item = store.items[index];
-                    if (item.fired || item.at > now)
+                    if (now < VALID_TIME_FLOOR || item.fired || item.at > now)
                         continue;
                     item.fired = 1;
+                    if (std::strncmp(item.id, "local-", 6) == 0)
+                        item.reported = 1;
                     changed = true;
                     if (now - item.at > MAX_LATE_SECONDS)
                     {
@@ -116,7 +151,25 @@ namespace
                     break;
                 }
                 if (changed)
-                    persist_locked();
+                {
+                    const esp_err_t persist_result = persist_locked();
+                    if (persist_result != ESP_OK)
+                        ESP_LOGE(TAG, "Cannot persist fired schedule items: %s",
+                                 esp_err_to_name(persist_result));
+                }
+                if (!has_due)
+                {
+                    const int64_t monotonic_now = esp_timer_get_time();
+                    for (RuntimeItem& item : runtime_items)
+                    {
+                        if (!item.used || item.due_us > monotonic_now)
+                            continue;
+                        due = item.item;
+                        item.used = false;
+                        has_due = true;
+                        break;
+                    }
+                }
                 xSemaphoreGive(store_lock);
             }
 
@@ -124,11 +177,11 @@ namespace
             {
                 ESP_LOGI(TAG, "Firing local %s: %s", due.kind, due.title);
                 show_alert(due);
-                vTaskDelay(pdMS_TO_TICKS(12000));
                 DeviceDisplay::set_state("idle");
             }
 
-            if (report_fired != nullptr && now - last_report_attempt >= 10)
+            if (now >= VALID_TIME_FLOOR && report_fired != nullptr &&
+                now - last_report_attempt >= 10)
             {
                 last_report_attempt = now;
                 Item pending{};
@@ -175,6 +228,8 @@ namespace DeviceSchedule
     esp_err_t start(ReportFired report)
     {
         report_fired = report;
+        if (store_lock != nullptr)
+            return ESP_ERR_INVALID_STATE;
         store_lock = xSemaphoreCreateMutex();
         if (store_lock == nullptr)
             return ESP_ERR_NO_MEM;
@@ -242,16 +297,177 @@ namespace DeviceSchedule
             const bool due_pending = !store.items[old].fired && now >= VALID_TIME_FLOOR &&
                                      store.items[old].at <= now &&
                                      now - store.items[old].at <= MAX_LATE_SECONDS;
-            if (!present && ((store.items[old].fired && !store.items[old].reported) || due_pending))
+            const bool local_pending = !store.items[old].fired &&
+                                       std::strncmp(store.items[old].id, "local-", 6) == 0;
+            if (!present && ((store.items[old].fired && !store.items[old].reported) ||
+                             due_pending || local_pending))
             {
                 next.items[next.count++] = store.items[old];
             }
         }
 
         store = next;
-        persist_locked();
+        const esp_err_t persist_result = persist_locked();
         xSemaphoreGive(store_lock);
+        if (persist_result != ESP_OK)
+            ESP_LOGE(TAG, "Cannot persist synced schedule: %s", esp_err_to_name(persist_result));
         ESP_LOGI(TAG, "Schedule synced: %u items", static_cast<unsigned>(next.count));
+    }
+
+    esp_err_t add_after(const char* title, const char* kind, uint32_t delay_seconds,
+                        bool* persisted)
+    {
+        if (title == nullptr || title[0] == '\0' || kind == nullptr || kind[0] == '\0' ||
+            persisted == nullptr || delay_seconds == 0 || delay_seconds > 7 * 24 * 60 * 60) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        *persisted = false;
+        if (store_lock == nullptr || xSemaphoreTake(store_lock, pdMS_TO_TICKS(200)) != pdTRUE)
+            return ESP_ERR_TIMEOUT;
+
+        Item item{};
+        make_local_id(item.id, sizeof(item.id));
+        std::snprintf(item.title, sizeof(item.title), "%s", title);
+        std::snprintf(item.kind, sizeof(item.kind), "%s", kind);
+        const int64_t now = static_cast<int64_t>(time(nullptr));
+        esp_err_t result = ESP_OK;
+        if (now >= VALID_TIME_FLOOR)
+        {
+            compact_store_locked();
+            if (store.count >= MAX_ITEMS)
+            {
+                xSemaphoreGive(store_lock);
+                return ESP_ERR_NO_MEM;
+            }
+            item.at = now + delay_seconds;
+            store.items[store.count++] = item;
+            result = persist_locked();
+            if (result == ESP_OK)
+            {
+                *persisted = true;
+            }
+            else
+            {
+                --store.count;
+                ESP_LOGE(TAG, "Cannot persist local %s: %s", kind, esp_err_to_name(result));
+            }
+        }
+        else if (now < VALID_TIME_FLOOR)
+        {
+            RuntimeItem* available = nullptr;
+            for (RuntimeItem& candidate : runtime_items)
+            {
+                if (!candidate.used)
+                {
+                    available = &candidate;
+                    break;
+                }
+            }
+            if (available == nullptr)
+            {
+                result = ESP_ERR_NO_MEM;
+            }
+            else
+            {
+                available->item = item;
+                available->due_us = esp_timer_get_time() +
+                    static_cast<int64_t>(delay_seconds) * 1'000'000;
+                available->used = true;
+            }
+        }
+        else
+        {
+            result = ESP_ERR_NO_MEM;
+        }
+        xSemaphoreGive(store_lock);
+        return result;
+    }
+
+    esp_err_t add_alarm_utc(int hour, int minute)
+    {
+        if (hour < 0 || hour > 23 || minute < 0 || minute > 59)
+            return ESP_ERR_INVALID_ARG;
+        const int64_t now = static_cast<int64_t>(time(nullptr));
+        if (now < VALID_TIME_FLOOR)
+            return ESP_ERR_INVALID_STATE;
+
+        const int64_t day_start = now - now % 86400;
+        int64_t at = day_start + hour * 3600 + minute * 60;
+        if (at <= now)
+            at += 86400;
+
+        if (store_lock == nullptr || xSemaphoreTake(store_lock, pdMS_TO_TICKS(200)) != pdTRUE)
+            return ESP_ERR_TIMEOUT;
+        compact_store_locked();
+        if (store.count >= MAX_ITEMS)
+        {
+            xSemaphoreGive(store_lock);
+            return ESP_ERR_NO_MEM;
+        }
+        Item item{};
+        make_local_id(item.id, sizeof(item.id));
+        std::snprintf(item.title, sizeof(item.title), "Alarm");
+        std::snprintf(item.kind, sizeof(item.kind), "alarm");
+        item.at = at;
+        store.items[store.count++] = item;
+        const esp_err_t result = persist_locked();
+        if (result != ESP_OK)
+        {
+            --store.count;
+            ESP_LOGE(TAG, "Cannot persist local alarm: %s", esp_err_to_name(result));
+        }
+        xSemaphoreGive(store_lock);
+        return result;
+    }
+
+    esp_err_t list(char (*items)[64], size_t maximum, size_t* count,
+                   size_t* total_count)
+    {
+        if (items == nullptr || maximum == 0 || count == nullptr || total_count == nullptr)
+            return ESP_ERR_INVALID_ARG;
+        *count = 0;
+        *total_count = 0;
+        if (store_lock == nullptr || xSemaphoreTake(store_lock, pdMS_TO_TICKS(200)) != pdTRUE)
+            return ESP_ERR_TIMEOUT;
+
+        for (uint32_t index = 0; index < store.count; ++index)
+        {
+            const Item& item = store.items[index];
+            if (item.fired)
+                continue;
+            if (*count < maximum)
+            {
+                char time_text[20]{};
+                if (item.at >= VALID_TIME_FLOOR)
+                {
+                    const time_t at = static_cast<time_t>(item.at);
+                    struct tm timeinfo{};
+                    if (gmtime_r(&at, &timeinfo) != nullptr)
+                        std::strftime(time_text, sizeof(time_text), " %H:%M UTC", &timeinfo);
+                }
+                std::snprintf(items[*count], 64, "%.10s: %.32s%.16s",
+                              item.kind, item.title, time_text);
+                ++*count;
+            }
+            ++*total_count;
+        }
+        for (const RuntimeItem& item : runtime_items)
+        {
+            if (!item.used)
+                continue;
+            if (*count < maximum)
+            {
+                const int64_t remaining = std::max<int64_t>(
+                    0, (item.due_us - esp_timer_get_time() + 999'999) / 1'000'000);
+                std::snprintf(items[*count], 64, "%.10s: %.25s (%lus)",
+                              item.item.kind, item.item.title,
+                              static_cast<unsigned long>(remaining));
+                ++*count;
+            }
+            ++*total_count;
+        }
+        xSemaphoreGive(store_lock);
+        return *total_count == 0 ? ESP_ERR_NOT_FOUND : ESP_OK;
     }
 
 } // namespace DeviceSchedule

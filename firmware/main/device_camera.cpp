@@ -4,12 +4,14 @@
 #include <cstring>
 
 #include "device_network.h"
+#include "device_storage.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -91,7 +93,19 @@ namespace
         while (true)
         {
             uint32_t flags = 0;
-            usb_host_lib_handle_events(portMAX_DELAY, &flags);
+            const esp_err_t host_result =
+                usb_host_lib_handle_events(pdMS_TO_TICKS(10), &flags);
+            if (host_result != ESP_OK && host_result != ESP_ERR_TIMEOUT)
+            {
+                ESP_LOGE(TAG, "USB host event processing failed: %s",
+                         esp_err_to_name(host_result));
+            }
+            const esp_err_t msc_result = DeviceStorage::poll_usb_msc_events(0);
+            if (msc_result != ESP_OK)
+            {
+                ESP_LOGE(TAG, "USB mass-storage event processing failed: %s",
+                         esp_err_to_name(msc_result));
+            }
             if (flags & USB_HOST_LIB_EVENT_FLAGS_NO_CLIENTS)
                 usb_host_device_free_all();
         }
@@ -247,13 +261,18 @@ namespace DeviceCamera
 
         usb_host_config_t host_config{};
         host_config.skip_phy_setup = false;
-        host_config.intr_flags = ESP_INTR_FLAG_LEVEL1;
+        host_config.intr_flags = ESP_INTR_FLAG_LOWMED;
         esp_err_t result = usb_host_install(&host_config);
         if (result != ESP_OK)
             return result;
 
-        if (xTaskCreate(usb_library_task, "usb_host", 4096, nullptr, 15, nullptr) != pdPASS)
+        if (xTaskCreateWithCaps(usb_library_task, "usb_host", 4096, nullptr, 10, nullptr,
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
             return ESP_ERR_NO_MEM;
+
+        const esp_err_t msc_result = DeviceStorage::start_usb_msc();
+        if (msc_result != ESP_OK)
+            ESP_LOGE(TAG, "USB flash storage driver failed to start: %s", esp_err_to_name(msc_result));
 
         uvc_host_driver_config_t driver{};
         driver.driver_task_stack_size = 4096;
@@ -265,7 +284,8 @@ namespace DeviceCamera
         if (result != ESP_OK)
             return result;
 
-        if (xTaskCreate(camera_task, "camera", 8192, nullptr, 5, nullptr) != pdPASS)
+        if (xTaskCreateWithCaps(camera_task, "camera", 8192, nullptr, 5, nullptr,
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
             return ESP_ERR_NO_MEM;
         ESP_LOGI(TAG, "USB camera host started");
         return ESP_OK;

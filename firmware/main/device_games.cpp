@@ -514,8 +514,36 @@ namespace
 
     bool wants_stop(const char *normalized)
     {
-        return has_any(normalized, {"stop", "quit", "exit", "cancel", "enough", "end game", "end the game",
-                                    "stop playing", "im done", "i am done", "main menu", "go home", "no more"});
+        const char *exact_commands[] = {
+            " stop ", " quit ", " exit ", " cancel ", " close ", " enough ",
+            " im done ", " i am done ", " no more ",
+        };
+        for (const char *command : exact_commands)
+        {
+            if (std::strcmp(normalized, command) == 0)
+                return true;
+        }
+        return has_any(normalized, {
+            "close game", "close the game", "close this game",
+            "quit game", "quit the game", "quit this game",
+            "exit game", "exit the game", "exit this game",
+            "cancel game", "cancel the game", "cancel this game",
+            "end game", "end the game", "end this game",
+            "stop game", "stop the game", "stop this game", "stop playing",
+            "leave game", "leave the game", "leave this game",
+            "main menu", "go home",
+        });
+    }
+
+    bool wants_pass(const char *normalized)
+    {
+        return std::strcmp(normalized, " pass ") == 0 ||
+               std::strcmp(normalized, " skip ") == 0 ||
+               has_any(normalized, {
+                   "pass turn", "pass my turn", "pass this turn",
+                   "pass this question", "skip turn", "skip my turn", "skip this turn",
+                   "skip question", "skip this question", "i pass",
+               });
     }
 
     bool wants_restart(const char *normalized)
@@ -1789,6 +1817,75 @@ namespace DeviceGames
         std::snprintf(reply.status, sizeof(reply.status), "idle");
     }
 
+    void pass_turn(Reply &reply)
+    {
+        if (finished)
+        {
+            say(reply, "This game is complete. Say play again or cancel the game.");
+            return;
+        }
+        switch (current)
+        {
+        case Game::Trivia:
+            ++trivia_index;
+            if (trivia_index >= TRIVIA_ROUNDS)
+            {
+                finished = true;
+                conclude(trivia_score >= 3 ? "win" : "loss", trivia_score, TRIVIA_ROUNDS, TRIVIA_ROUNDS);
+                trivia_render("GAME COMPLETE");
+                say(reply, "Question passed. Trivia complete. You scored %d out of %d. Say play again, or stop.",
+                    trivia_score, TRIVIA_ROUNDS);
+            }
+            else
+            {
+                trivia_render("SKIPPED");
+                trivia_speak_question(reply, "Question passed.");
+            }
+            break;
+        case Game::Word:
+            ++word_turns;
+            std::snprintf(word_last, sizeof(word_last), "PASS");
+            if (word_turns >= WORD_TURNS)
+            {
+                finished = true;
+                conclude(word_hits >= WORD_TARGET ? "win" : "loss", word_hits, WORD_TARGET, word_turns);
+                word_render();
+                say(reply, "Turn passed. Round over. You found %d of %d related words for %s. Say play again, or stop.",
+                    word_hits, WORD_TARGET, TOPICS[topic_index].word);
+            }
+            else
+            {
+                word_render();
+                say(reply, "Turn passed. My word is %s. Say another related word.",
+                    TOPICS[topic_index].word);
+            }
+            break;
+        case Game::Rps:
+            say(reply, "Round passed. No score change. Say rock, paper, or scissors when you are ready.");
+            break;
+        case Game::Hangman:
+            say(reply, "Guess skipped. Say a letter when you are ready.");
+            break;
+        case Game::Number:
+            say(reply, "Guess skipped. The game is still active. Say a number when you are ready.");
+            break;
+        case Game::TicTacToe:
+            say(reply, "There is no turn to pass in tic tac toe. Say a square or cancel the game.");
+            break;
+        case Game::Sudoku:
+            say(reply, "There is no turn to pass in sudoku. Say a row and column, or cancel the game.");
+            break;
+        case Game::Dice:
+        case Game::Roulette:
+        case Game::Symbols:
+            say(reply, "There is no turn to pass. Say roll, spin, or choose when you are ready.");
+            break;
+        case Game::None:
+            reply.handled = false;
+            break;
+        }
+    }
+
     void input(const char *text, Reply &reply)
     {
         reset_reply(reply);
@@ -1804,6 +1901,12 @@ namespace DeviceGames
         if (wants_stop(normalized))
         {
             stop(reply);
+            return;
+        }
+        if (wants_pass(normalized))
+        {
+            pass_turn(reply);
+            finish_reply(reply);
             return;
         }
         switch (current)

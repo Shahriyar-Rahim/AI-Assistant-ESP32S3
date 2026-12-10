@@ -131,6 +131,30 @@ dependencies:
     - esp32h4
     - linux
     version: 1.6.1
+  espressif/usb_host_msc:
+    component_hash: 12d4b70d213c927f55539eeda42ef2e957be7ab0fdc127a3dfa394c40af19ec8
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    - name: espressif/usb
+      registry_url: https://components.espressif.com
+      require: public
+      rules:
+      - if: idf_version >=6.0
+      - if: target not in ["linux"]
+      version: ^1.6.1
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    targets:
+    - esp32s2
+    - esp32s3
+    - esp32p4
+    - esp32h4
+    - esp32s31
+    - linux
+    version: 1.3.1
   espressif/usb_host_uvc:
     component_hash: 183e5737a457f2e8d6b2cc6fa5a1ba6faa5f77e1b7d64f3fe57462ccf2a38e17
     dependencies:
@@ -171,8 +195,9 @@ direct_dependencies:
 - espressif/esp-sr
 - espressif/esp_websocket_client
 - espressif/mdns
+- espressif/usb_host_msc
 - espressif/usb_host_uvc
 - lvgl/lvgl
-manifest_hash: a70247c9dc78c751a444caea13afd8fb703dd9a383fbed662c7d7c752151bf41
+manifest_hash: ec71410ddd940d0c7ebcd7db79f0ef7694dcee0ed13d5140add4900d05d8771e
 target: esp32s3
 version: 3.0.0

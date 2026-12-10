@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import os
-import struct
-from array import array
 
 import httpx
+import numpy as np
 
 
 class TTSServiceError(RuntimeError):
@@ -18,26 +17,32 @@ def resample_pcm(pcm: bytes, source_rate: int, target_rate: int) -> bytes:
         raise ValueError("PCM sample rates must be positive")
     if source_rate == target_rate:
         return pcm
-    samples = array("h")
-    samples.frombytes(pcm)
-    if struct.pack("=H", 1) != struct.pack("<H", 1):
-        samples.byteswap()
-    if not samples:
+    samples = np.frombuffer(pcm, dtype="<i2").astype(np.float64)
+    if samples.size == 0:
         return b""
     output_count = (len(samples) * target_rate + source_rate - 1) // source_rate
-    converted = array("h")
-    for output_index in range(output_count):
-        source_position_num = output_index * source_rate
-        left_index = source_position_num // target_rate
-        fraction_num = source_position_num % target_rate
-        right_index = min(left_index + 1, len(samples) - 1)
-        value = (
-            samples[left_index] * (target_rate - fraction_num)
-            + samples[right_index] * fraction_num
-        ) // target_rate
-        converted.append(max(-32768, min(32767, value)))
-    if struct.pack("=H", 1) != struct.pack("<H", 1):
-        converted.byteswap()
+    converted = np.empty(output_count, dtype="<i2")
+    cutoff = min(1.0, target_rate / source_rate)
+    radius = 16
+    offsets = np.arange(-radius + 1, radius + 1)
+    window_phase = np.pi / radius
+    for start in range(0, output_count, 8192):
+        end = min(start + 8192, output_count)
+        positions = np.arange(start, end, dtype=np.float64) * source_rate / target_rate
+        centers = np.floor(positions).astype(np.int64)
+        indices = centers[:, None] + offsets
+        distances = positions[:, None] - indices
+        inside_window = np.abs(distances) < radius
+        window = np.where(
+            inside_window,
+            0.42 + 0.5 * np.cos(window_phase * distances) +
+            0.08 * np.cos(2 * window_phase * distances),
+            0.0,
+        )
+        weights = cutoff * np.sinc(cutoff * distances) * window
+        edge_indices = np.clip(indices, 0, len(samples) - 1)
+        values = np.sum(samples[edge_indices] * weights, axis=1) / np.sum(weights, axis=1)
+        converted[start:end] = np.rint(values).clip(-32768, 32767).astype("<i2")
     return converted.tobytes()
 
 
@@ -45,7 +50,12 @@ def resample_24k_to_16k(pcm: bytes) -> bytes:
     return resample_pcm(pcm, 24_000, 16_000)
 
 
-async def synthesize_pcm(text: str, model: str, voice: str) -> bytes:
+async def synthesize_pcm(
+    text: str,
+    model: str,
+    voice: str,
+    instructions: str = "",
+) -> bytes:
     api_key = os.getenv("OPENAI_API_KEY", "")
     if not api_key:
         raise TTSServiceError("OPENAI_API_KEY is required for OpenAI TTS")
@@ -56,7 +66,13 @@ async def synthesize_pcm(text: str, model: str, voice: str) -> bytes:
             response = await client.post(
                 "https://api.openai.com/v1/audio/speech",
                 headers={"Authorization": f"Bearer {api_key}"},
-                json={"model": model, "voice": voice, "input": text, "response_format": "pcm"},
+                json={
+                    "model": model,
+                    "voice": voice,
+                    "input": text,
+                    "response_format": "pcm",
+                    **({"instructions": instructions} if instructions else {}),
+                },
             )
         response.raise_for_status()
         result = resample_24k_to_16k(response.content)

@@ -1,6 +1,9 @@
 import asyncio
 import io
+import math
 import struct
+import sys
+import types
 import wave
 from types import SimpleNamespace
 
@@ -11,8 +14,9 @@ from app.services.assistant import orchestrator
 from app.services.ai.providers import GeminiProvider, OllamaProvider, OpenAIProvider
 from app.services.stt.whisper_api import validate_wav
 from app.services.tts import local as local_tts
+from app.services.tts import openai_api
 from app.services.tts.openai_api import TTSServiceError, resample_24k_to_16k
-from app.services.wake_word.detector import WakeWordDetector
+from app.services.wake_word.detector import WakeWordDetector, WakeWordUnavailable
 
 
 def test_wake_detector_collects_multiple_pcm_frames_into_model_windows() -> None:
@@ -37,6 +41,28 @@ def test_wake_detector_ignores_other_wake_labels() -> None:
     assert detector.process(bytes(1280 * 2)) == (False, None)
 
 
+def test_wake_detector_reports_missing_openwakeword_assets(tmp_path, monkeypatch) -> None:
+    class MissingAsset(Exception):
+        pass
+
+    model_module = types.ModuleType("openwakeword.model")
+
+    def fail_to_load(*_args, **_kwargs):
+        raise MissingAsset("NO_SUCHFILE: melspectrogram.onnx")
+
+    model_module.Model = fail_to_load
+    package_module = types.ModuleType("openwakeword")
+    package_module.__path__ = []
+    monkeypatch.setitem(sys.modules, "openwakeword", package_module)
+    monkeypatch.setitem(sys.modules, "openwakeword.model", model_module)
+    monkeypatch.setitem(sys.modules, "numpy", types.ModuleType("numpy"))
+    model_path = tmp_path / "wake.onnx"
+    model_path.touch()
+
+    with pytest.raises(WakeWordUnavailable, match="download_models"):
+        WakeWordDetector(str(model_path), 0.6)
+
+
 def test_tts_stream_paces_pcm_chunks_to_firmware_playback_rate(monkeypatch) -> None:
     chunks: list[bytes] = []
     delays: list[float] = []
@@ -46,7 +72,8 @@ def test_tts_stream_paces_pcm_chunks_to_firmware_playback_rate(monkeypatch) -> N
         async def send_bytes(self, data: bytes) -> None:
             chunks.append(data)
 
-    async def fake_synthesize_pcm(text: str, model: str, voice: str) -> bytes:
+    async def fake_synthesize_pcm(text: str, model: str, voice: str, instructions: str) -> bytes:
+        assert instructions == "clear voice"
         return bytes(640 * 3)
 
     async def fake_send_json(websocket, device_id: str, message_type: str, payload: dict) -> None:
@@ -61,7 +88,12 @@ def test_tts_stream_paces_pcm_chunks_to_firmware_playback_rate(monkeypatch) -> N
     monkeypatch.setattr(orchestrator.asyncio, "sleep", fake_sleep)
     application = SimpleNamespace(state=SimpleNamespace(
         audio_echo_until={},
-        settings=SimpleNamespace(tts_provider="openai", tts_model="gpt-4o-mini-tts", tts_voice="alloy"),
+        settings=SimpleNamespace(
+            tts_provider="openai",
+            tts_model="gpt-4o-mini-tts",
+            tts_voice="alloy",
+            tts_instructions="clear voice",
+        ),
     ))
 
     asyncio.run(orchestrator._speak(application, FakeWebSocket(), "device", "Hello"))
@@ -79,7 +111,7 @@ def test_tts_stream_never_runs_further_ahead_than_the_lead(monkeypatch) -> None:
         async def send_bytes(self, data: bytes) -> None:
             return None
 
-    async def fake_synthesize_pcm(text: str, model: str, voice: str) -> bytes:
+    async def fake_synthesize_pcm(text: str, model: str, voice: str, instructions: str) -> bytes:
         return bytes(32_000 * 2)
 
     async def fake_send_json(*_args, **_kwargs) -> None:
@@ -94,13 +126,18 @@ def test_tts_stream_never_runs_further_ahead_than_the_lead(monkeypatch) -> None:
     monkeypatch.setattr(orchestrator.asyncio, "sleep", fake_sleep)
     application = SimpleNamespace(state=SimpleNamespace(
         audio_echo_until={},
-        settings=SimpleNamespace(tts_provider="openai", tts_model="gpt-4o-mini-tts", tts_voice="alloy"),
+        settings=SimpleNamespace(
+            tts_provider="openai",
+            tts_model="gpt-4o-mini-tts",
+            tts_voice="alloy",
+            tts_instructions="",
+        ),
     ))
 
     asyncio.run(orchestrator._speak(application, FakeWebSocket(), "device", "Hello"))
 
-    # The first 0.5 s (25 chunks) is sent immediately; afterwards the sender waits for playback to catch up.
-    assert delays[:24] == [0.0] * 24
+    # Keep 0.75 seconds queued ahead of playback to tolerate Wi-Fi jitter.
+    assert delays[:37] == [0.0] * 37
     assert max(delays) > 0
 
 
@@ -197,8 +234,10 @@ def test_tts_environment_configuration_is_loaded_and_validated(monkeypatch) -> N
     monkeypatch.setenv("TTS_PROVIDER", "local")
     monkeypatch.setenv("TTS_MODEL", "custom-model")
     monkeypatch.setenv("TTS_VOICE", "nova")
+    monkeypatch.setenv("TTS_INSTRUCTIONS", "Speak clearly.")
     settings = Settings.from_env()
     assert (settings.tts_provider, settings.tts_model, settings.tts_voice) == ("local", "custom-model", "nova")
+    assert settings.tts_instructions == "Speak clearly."
 
     monkeypatch.setenv("TTS_PROVIDER", "unsupported")
     with pytest.raises(ValueError, match="TTS_PROVIDER"):
@@ -212,8 +251,56 @@ def test_pcm_resampling_produces_16khz_sample_count() -> None:
     assert struct.unpack_from("<h", result)[0] == 1000
 
 
+def test_pcm_downsampling_rejects_frequencies_above_target_nyquist() -> None:
+    source_rate = 24_000
+    source = struct.pack(
+        "<2400h",
+        *(round(10_000 * math.sin(2 * math.pi * 10_000 * index / source_rate))
+          for index in range(2400)),
+    )
+    result = resample_24k_to_16k(source)
+    samples = struct.unpack(f"<{len(result) // 2}h", result)
+
+    assert math.sqrt(sum(sample * sample for sample in samples) / len(samples)) < 500
+
+
+def test_openai_tts_sends_voice_instructions(monkeypatch) -> None:
+    request: dict[str, object] = {}
+
+    class Response:
+        content = struct.pack("<2400h", *([1000] * 2400))
+
+        def raise_for_status(self) -> None:
+            return None
+
+    class Client:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args) -> None:
+            return None
+
+        async def post(self, _url, *, headers, json):
+            request.update(json)
+            return Response()
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(openai_api.httpx, "AsyncClient", Client)
+
+    result = asyncio.run(openai_api.synthesize_pcm(
+        "Hello.", "gpt-4o-mini-tts", "nova", "Speak clearly and do not stretch word endings.",
+    ))
+
+    assert request["voice"] == "nova"
+    assert request["instructions"] == "Speak clearly and do not stretch word endings."
+    assert len(result) == 1600 * 2
+
+
 def test_local_tts_normalizes_espeak_wav_to_firmware_pcm(monkeypatch) -> None:
-    monkeypatch.setattr(local_tts, "piper_model_path", lambda: None)
+    monkeypatch.setattr(local_tts, "piper_model_path", lambda *_args: None)
     audio = io.BytesIO()
     with wave.open(audio, "wb") as stream:
         stream.setnchannels(1)
@@ -224,7 +311,7 @@ def test_local_tts_normalizes_espeak_wav_to_firmware_pcm(monkeypatch) -> None:
     monkeypatch.setattr(local_tts.shutil, "which", lambda _name: "/usr/bin/espeak-ng")
 
     def run_espeak(arguments, **_kwargs):
-        assert arguments == ["/usr/bin/espeak-ng", "--stdout", "-v", "en-us+f3", "-p", "60", "-s", "160", "Hello"]
+        assert arguments == ["/usr/bin/espeak-ng", "--stdout", "-v", "en-us+f3", "-p", "60", "-s", "145", "Hello"]
         return local_tts.subprocess.CompletedProcess(arguments, 0, audio.getvalue(), b"")
 
     monkeypatch.setattr(local_tts.subprocess, "run", run_espeak)
@@ -235,7 +322,7 @@ def test_local_tts_normalizes_espeak_wav_to_firmware_pcm(monkeypatch) -> None:
 
 
 def test_local_tts_reports_missing_engine(monkeypatch) -> None:
-    monkeypatch.setattr(local_tts, "piper_model_path", lambda: None)
+    monkeypatch.setattr(local_tts, "piper_model_path", lambda *_args: None)
     monkeypatch.setattr(local_tts.shutil, "which", lambda _name: None)
     with pytest.raises(TTSServiceError, match="eSpeak NG is not installed"):
         asyncio.run(local_tts.synthesize_local_pcm("Hello", "en"))
@@ -306,7 +393,7 @@ def test_gemini_tts_requires_key_and_supported_voice(monkeypatch) -> None:
 def test_local_tts_prefers_piper_when_voice_model_exists(monkeypatch, tmp_path) -> None:
     model = tmp_path / "voice.onnx"
     model.write_bytes(b"model")
-    monkeypatch.setattr(local_tts, "piper_model_path", lambda: model)
+    monkeypatch.setattr(local_tts, "piper_model_path", lambda *_args: model)
     monkeypatch.setattr(local_tts, "_synthesize_piper", lambda text, path: struct.pack("<4h", 1, 2, 3, 4))
     result = asyncio.run(local_tts.synthesize_local_pcm("Hello", "en"))
     assert result == struct.pack("<4h", 1, 2, 3, 4)

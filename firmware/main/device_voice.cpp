@@ -6,16 +6,18 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 
 #include "audio_i2s.h"
 #include "device_display.h"
 #include "device_games.h"
-#include "device_miner.h"
+#include "device_schedule.h"
 #include "device_storage.h"
 #include "esp_afe_sr_iface.h"
 #include "esp_afe_sr_models.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_mn_iface.h"
 #include "esp_mn_models.h"
 #include "esp_mn_speech_commands.h"
@@ -34,8 +36,9 @@ constexpr int64_t SESSION_TIMEOUT_US = 25LL * 1000 * 1000;
 constexpr int64_t ONLINE_WINDOW_US = 60LL * 1000 * 1000;
 constexpr size_t MAX_AFE_FRAME_SAMPLES = 1024;
 constexpr size_t MAX_MN_FRAME_SAMPLES = 1024;
-constexpr size_t MAX_KNOWLEDGE_TERMS = 20;
+constexpr size_t MAX_KNOWLEDGE_TERMS = 17;
 constexpr size_t PROMPT_FILENAME_LENGTH = 32;
+constexpr int64_t VALID_TIME_FLOOR = 1'700'000'000;
 
 enum Command : int {
     CMD_LIST_GAMES = 1,
@@ -51,15 +54,21 @@ enum Command : int {
     CMD_ONLINE,
     CMD_SLEEP,
     CMD_SEARCH_KB,
-    CMD_START_MINER,
-    CMD_STOP_MINER,
-    CMD_MINER_STATUS,
     CMD_ADD_NOTE,
     CMD_ADD_TODO,
     CMD_ADD_SCHEDULE,
     CMD_STOP_GAME,
     CMD_RESTART_GAME,
     CMD_START_SUDOKU,
+    CMD_TIME,
+    CMD_DATE,
+    CMD_JOKE,
+    CMD_LIST_TODOS,
+    CMD_LIST_NOTES,
+    CMD_LIST_SCHEDULE,
+    CMD_SET_TIMER,
+    CMD_SET_REMINDER,
+    CMD_SET_ALARM,
     CMD_GAME_INPUT = 100,
     CMD_ROCK = 150,
     CMD_PAPER,
@@ -70,6 +79,11 @@ enum Command : int {
     CMD_TRIVIA_D,
     CMD_HANGMAN_A = 200,
     CMD_SUDOKU_CELL = 300,
+    CMD_UNIT_SECONDS = 400,
+    CMD_UNIT_MINUTES,
+    CMD_UNIT_HOURS,
+    CMD_AM,
+    CMD_PM,
 };
 
 constexpr const char* SUDOKU_NUMBERS[] = {
@@ -94,19 +108,19 @@ constexpr Phrase BASE_PHRASES[] = {
     {CMD_LIST_GAMES, "what games do you have"},
     {CMD_LIST_GAMES, "list games"},
     {CMD_START_TTT, "play tic tac toe"},
-    {CMD_START_TTT, "start tic tac toe"},
+    {CMD_STOP_GAME, "exit the game"},
     {CMD_START_RPS, "play rock paper scissors"},
     {CMD_START_NUMBER, "play number guessing"},
     {CMD_START_TRIVIA, "play trivia"},
     {CMD_START_HANGMAN, "play hangman"},
     {CMD_START_WORD, "play word association"},
     {CMD_START_SUDOKU, "play sudoku"},
-    {CMD_START_SUDOKU, "start sudoku"},
+    {CMD_STOP_GAME, "close the game"},
     {CMD_START_DICE, "play dice"},
     {CMD_START_ROULETTE, "play roulette"},
     {CMD_START_SYMBOLS, "play decision symbols"},
     {CMD_ONLINE, "ask online"},
-    {CMD_ONLINE, "search online"},
+    {CMD_STOP_GAME, "quit the game"},
     {CMD_SLEEP, "go to sleep"},
     {CMD_SLEEP, "stop listening"},
     {CMD_STOP_GAME, "stop game"},
@@ -117,18 +131,52 @@ constexpr Phrase BASE_PHRASES[] = {
     {CMD_ADD_TODO, "add a task"},
     {CMD_ADD_TODO, "add a todo"},
     {CMD_ADD_SCHEDULE, "schedule"},
-    {CMD_SEARCH_KB, "search knowledge"},
-    {CMD_SEARCH_KB, "look up"},
     {CMD_SEARCH_KB, "search for"},
-    {CMD_START_MINER, "start bitcoin miner"},
-    {CMD_START_MINER, "start the bitcoin miner"},
-    {CMD_STOP_MINER, "stop bitcoin miner"},
-    {CMD_STOP_MINER, "stop mining"},
-    {CMD_MINER_STATUS, "bitcoin miner status"},
-    {CMD_MINER_STATUS, "miner status"},
+    {CMD_TIME, "what time is it"},
+    {CMD_DATE, "what is the date"},
+    {CMD_JOKE, "tell me a joke"},
+    {CMD_LIST_TODOS, "list my tasks"},
+    {CMD_STOP_GAME, "cancel the game"},
+    {CMD_LIST_NOTES, "list my notes"},
+    {CMD_LIST_NOTES, "show my notes"},
+    {CMD_LIST_SCHEDULE, "list my reminders"},
+    {CMD_LIST_SCHEDULE, "list my alarms"},
+    {CMD_LIST_SCHEDULE, "list timers"},
+    {CMD_SET_TIMER, "set a timer"},
+    {CMD_SET_REMINDER, "set a reminder"},
+    {CMD_SET_ALARM, "set an alarm"},
+};
+
+struct TodoPhrase {
+    const char* text;
+};
+
+constexpr TodoPhrase TODO_PHRASES[] = {
+    {"add todo buy milk"},
+    {"add todo buy groceries"},
+    {"add todo take medicine"},
+    {"add todo call family"},
+    {"add todo water plants"},
+    {"add todo pay bills"},
+    {"add todo clean room"},
+    {"add todo do laundry"},
+    {"add todo exercise"},
+    {"add todo read a book"},
+};
+
+constexpr Phrase UNIT_PHRASES[] = {
+    {CMD_UNIT_SECONDS, "second"},
+    {CMD_UNIT_SECONDS, "seconds"},
+    {CMD_UNIT_MINUTES, "minute"},
+    {CMD_UNIT_MINUTES, "minutes"},
+    {CMD_UNIT_HOURS, "hour"},
+    {CMD_UNIT_HOURS, "hours"},
+    {CMD_AM, "am"},
+    {CMD_PM, "pm"},
 };
 
 constexpr Phrase GAME_INPUT_PHRASES[] = {
+    {CMD_GAME_INPUT, "zero"},
     {CMD_GAME_INPUT, "one"},
     {CMD_GAME_INPUT, "two"},
     {CMD_GAME_INPUT, "three"},
@@ -159,11 +207,11 @@ constexpr Phrase GAME_INPUT_PHRASES[] = {
     {CMD_GAME_INPUT, "one hundred"},
     {CMD_GAME_INPUT, "top left"},
     {CMD_GAME_INPUT, "top middle"},
-    {CMD_GAME_INPUT, "top center"},
+    {CMD_GAME_INPUT, "skip"},
     {CMD_GAME_INPUT, "top right"},
     {CMD_GAME_INPUT, "middle left"},
     {CMD_GAME_INPUT, "middle"},
-    {CMD_GAME_INPUT, "center"},
+    {CMD_GAME_INPUT, "pass"},
     {CMD_GAME_INPUT, "middle right"},
     {CMD_GAME_INPUT, "bottom left"},
     {CMD_GAME_INPUT, "bottom middle"},
@@ -189,15 +237,31 @@ constexpr size_t OFFLINE_COMMAND_COUNT =
     sizeof(BASE_PHRASES) / sizeof(BASE_PHRASES[0]) +
     sizeof(GAME_INPUT_PHRASES) / sizeof(GAME_INPUT_PHRASES[0]) +
     sizeof(WORD_GAME_WORDS) / sizeof(WORD_GAME_WORDS[0]) +
-    26 + 81 + MAX_KNOWLEDGE_TERMS * 6;
+    sizeof(TODO_PHRASES) / sizeof(TODO_PHRASES[0]) +
+    sizeof(UNIT_PHRASES) / sizeof(UNIT_PHRASES[0]) +
+    26 + 81 +         MAX_KNOWLEDGE_TERMS * 6;
 static_assert(OFFLINE_COMMAND_COUNT <= ESP_MN_MAX_PHRASE_NUM,
               "Offline command grammar exceeds the MultiNet phrase limit");
+
+enum class PendingAction : uint8_t {
+    None,
+    TimerValue,
+    TimerUnit,
+    ReminderValue,
+    ReminderUnit,
+    AlarmHour,
+    AlarmMinute,
+    AlarmMeridiem,
+};
 
 std::atomic_bool recognition_ready{false};
 std::atomic_bool model_waiter_created{false};
 std::atomic_bool sleep_requested{false};
 std::atomic_bool online_session_active{false};
 std::atomic<int64_t> forward_until_us{0};
+PendingAction pending_action = PendingAction::None;
+uint32_t pending_value = 0;
+int pending_alarm_hour = 0;
 const esp_afe_sr_iface_t* afe_handle = nullptr;
 esp_afe_sr_data_t* afe_data = nullptr;
 const esp_mn_iface_t* multinet_handle = nullptr;
@@ -224,6 +288,14 @@ esp_err_t register_commands() {
     for (const Phrase& phrase : GAME_INPUT_PHRASES) {
         ESP_RETURN_ON_ERROR(add_phrase(phrase.id, phrase.text), TAG,
                             "Cannot register game command");
+    }
+    for (const TodoPhrase& phrase : TODO_PHRASES) {
+        ESP_RETURN_ON_ERROR(add_phrase(CMD_ADD_TODO, phrase.text), TAG,
+                            "Cannot register common to-do command");
+    }
+    for (const Phrase& phrase : UNIT_PHRASES) {
+        ESP_RETURN_ON_ERROR(add_phrase(phrase.id, phrase.text), TAG,
+                            "Cannot register local time unit");
     }
     for (const char* word : WORD_GAME_WORDS) {
         ESP_RETURN_ON_ERROR(add_phrase(CMD_GAME_INPUT, word), TAG,
@@ -265,8 +337,8 @@ esp_err_t register_commands() {
             {"search for", CMD_SEARCH_KB},
             {"look up", CMD_SEARCH_KB},
             {"remember", CMD_ADD_NOTE},
-            {"take a note about", CMD_ADD_NOTE},
             {"add a task about", CMD_ADD_TODO},
+            {"add todo", CMD_ADD_TODO},
             {"schedule", CMD_ADD_SCHEDULE},
         };
         for (const auto& prefix : prefixes) {
@@ -412,13 +484,15 @@ void extract_payload(const char* recognized, const char* prefix, char* output, s
 }
 
 void append_local_item(esp_err_t (*append)(const char*), const char* command,
-                       const char* recognized, const char* prefix,
-                       DeviceGames::Reply& reply) {
+                       const char* recognized, const char* const* prefixes,
+                       size_t prefix_count, DeviceGames::Reply& reply) {
     char payload[128]{};
-    extract_payload(recognized, prefix, payload, sizeof(payload));
+    for (size_t index = 0; index < prefix_count && payload[0] == '\0'; ++index) {
+        extract_payload(recognized, prefixes[index], payload, sizeof(payload));
+    }
     if (payload[0] == '\0') {
         std::snprintf(reply.speech, sizeof(reply.speech),
-                      "Say %s followed by a keyword from your SD knowledge index.", command);
+                      "Say %s followed by a supported phrase, or use a saved SD keyword.", command);
         reply.sound = "error";
         reply.handled = true;
         return;
@@ -427,7 +501,7 @@ void append_local_item(esp_err_t (*append)(const char*), const char* command,
     if (result != ESP_OK) {
         ESP_LOGW(TAG, "Cannot save local %s: %s", command, esp_err_to_name(result));
         std::snprintf(reply.speech, sizeof(reply.speech),
-                      "I could not save that %s to the SD card.", command);
+                      "I could not save that %s to local storage.", command);
         reply.sound = "error";
         reply.handled = true;
         return;
@@ -435,6 +509,184 @@ void append_local_item(esp_err_t (*append)(const char*), const char* command,
     std::snprintf(reply.speech, sizeof(reply.speech), "Saved %s: %s.", command, payload);
     reply.sound = "success";
     reply.handled = true;
+}
+
+bool parse_spoken_number(const char* text, uint32_t* value) {
+    if (text == nullptr || value == nullptr) return false;
+    constexpr const char* small_numbers[] = {
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+        "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+        "seventeen", "eighteen", "nineteen", "twenty",
+    };
+    for (uint32_t number = 0; number < sizeof(small_numbers) / sizeof(small_numbers[0]); ++number) {
+        if (std::strcmp(text, small_numbers[number]) == 0) {
+            *value = number;
+            return true;
+        }
+    }
+    constexpr struct {
+        const char* word;
+        uint32_t number;
+    } tens[] = {
+        {"thirty", 30}, {"forty", 40}, {"fifty", 50}, {"sixty", 60},
+        {"seventy", 70}, {"eighty", 80}, {"ninety", 90}, {"one hundred", 100},
+    };
+    for (const auto& entry : tens) {
+        if (std::strcmp(text, entry.word) == 0) {
+            *value = entry.number;
+            return true;
+        }
+    }
+    return false;
+}
+
+void prompt_for_local_value(PendingAction action, const char* title, const char* detail) {
+    pending_action = action;
+    const esp_err_t sound_result = AudioI2S::queue_sound_effect("notification");
+    if (sound_result != ESP_OK) {
+        ESP_LOGW(TAG, "Cannot play local prompt tone: %s", esp_err_to_name(sound_result));
+    }
+    const esp_err_t display_result = DeviceDisplay::set_dashboard(
+        "offline", title, detail, nullptr, 0, 0, 0, 0, 0, 0, "⏱️");
+    if (display_result != ESP_OK) {
+        ESP_LOGW(TAG, "Cannot display local prompt: %s", esp_err_to_name(display_result));
+    }
+}
+
+void show_list(const char* title, const char* detail, char (*items)[64],
+               size_t count, size_t total_count) {
+    const char* display_items[6]{};
+    for (size_t index = 0; index < count && index < 6; ++index) {
+        display_items[index] = items[index];
+    }
+    if (total_count > count && count < 6) {
+        std::snprintf(items[count], 64, "And %u more", static_cast<unsigned>(total_count - count));
+        display_items[count] = items[count];
+        ++count;
+    }
+    const esp_err_t sound_result = AudioI2S::queue_sound_effect("success");
+    if (sound_result != ESP_OK) {
+        ESP_LOGW(TAG, "Cannot play local list tone: %s", esp_err_to_name(sound_result));
+    }
+    const esp_err_t display_result = DeviceDisplay::set_dashboard(
+        "offline", title, detail, display_items, count, 0, 0, 0, 0, 0, "📋");
+    if (display_result != ESP_OK) {
+        ESP_LOGW(TAG, "Cannot display local list: %s", esp_err_to_name(display_result));
+    }
+}
+
+bool handle_pending_command(int command, const char* normalized) {
+    if (pending_action == PendingAction::None) return false;
+
+    if ((pending_action == PendingAction::TimerValue ||
+         pending_action == PendingAction::ReminderValue ||
+         pending_action == PendingAction::AlarmHour ||
+         pending_action == PendingAction::AlarmMinute) &&
+        command == CMD_GAME_INPUT) {
+        uint32_t value = 0;
+        const bool duration_value = pending_action == PendingAction::TimerValue ||
+                                    pending_action == PendingAction::ReminderValue;
+        const uint32_t maximum = pending_action == PendingAction::AlarmHour ? 12 :
+            pending_action == PendingAction::AlarmMinute ? 59 : 100;
+        if (!parse_spoken_number(normalized, &value) || value > maximum ||
+            ((pending_action == PendingAction::AlarmHour || duration_value) && value == 0)) {
+            pending_action = PendingAction::None;
+            DeviceGames::Reply reply{};
+            std::snprintf(reply.speech, sizeof(reply.speech), "That number is out of range.");
+            reply.sound = "error";
+            reply.handled = true;
+            show_reply(reply, true);
+            return true;
+        }
+        pending_value = value;
+        if (pending_action == PendingAction::TimerValue) {
+            pending_action = PendingAction::TimerUnit;
+            prompt_for_local_value(
+                pending_action, "TIMER",
+                "Say a number: 1-20, 30, 40, 50, 60, 70, 80, 90, or 100.");
+        } else if (pending_action == PendingAction::ReminderValue) {
+            pending_action = PendingAction::ReminderUnit;
+            prompt_for_local_value(
+                pending_action, "REMINDER",
+                "Say a number: 1-20, 30, 40, 50, 60, 70, 80, 90, or 100.");
+        } else if (pending_action == PendingAction::AlarmHour) {
+            pending_alarm_hour = static_cast<int>(value);
+            pending_action = PendingAction::AlarmMinute;
+            prompt_for_local_value(pending_action, "ALARM", "Say 0-20, 30, 40, or 50 minutes.");
+        } else {
+            pending_value = pending_alarm_hour * 100 + value;
+            pending_action = PendingAction::AlarmMeridiem;
+            prompt_for_local_value(pending_action, "ALARM", "Say AM or PM. Alarm times use UTC.");
+        }
+        return true;
+    }
+
+    if ((pending_action == PendingAction::TimerUnit ||
+         pending_action == PendingAction::ReminderUnit) &&
+        (command == CMD_UNIT_SECONDS || command == CMD_UNIT_MINUTES ||
+         command == CMD_UNIT_HOURS)) {
+        uint32_t multiplier = command == CMD_UNIT_SECONDS ? 1 :
+            command == CMD_UNIT_MINUTES ? 60 : 3600;
+        const bool reminder = pending_action == PendingAction::ReminderUnit;
+        const uint32_t delay_seconds = pending_value * multiplier;
+        bool persisted = false;
+        const esp_err_t result = DeviceSchedule::add_after(
+            reminder ? "Reminder" : "Timer", reminder ? "reminder" : "timer",
+            delay_seconds, &persisted);
+        pending_action = PendingAction::None;
+        DeviceGames::Reply reply{};
+        if (result != ESP_OK) {
+            std::snprintf(reply.speech, sizeof(reply.speech),
+                          "I could not save that %s.", reminder ? "reminder" : "timer");
+            reply.sound = "error";
+        } else if (persisted) {
+            std::snprintf(reply.speech, sizeof(reply.speech),
+                          "%s set for %lu %s.",
+                          reminder ? "Reminder" : "Timer",
+                          static_cast<unsigned long>(pending_value),
+                          command == CMD_UNIT_SECONDS ? "seconds" :
+                              command == CMD_UNIT_MINUTES ? "minutes" : "hours");
+            reply.sound = "success";
+        } else {
+            std::snprintf(reply.speech, sizeof(reply.speech),
+                          "%s started, but will not survive a reboot until the clock is synced.",
+                          reminder ? "Reminder" : "Timer");
+            reply.sound = "notification";
+        }
+        reply.handled = true;
+        show_reply(reply, true);
+        return true;
+    }
+
+    if (pending_action == PendingAction::AlarmMeridiem &&
+        (command == CMD_AM || command == CMD_PM)) {
+        const int hour12 = static_cast<int>(pending_value / 100);
+        const int minute = static_cast<int>(pending_value % 100);
+        const int hour24 = (hour12 % 12) + (command == CMD_PM ? 12 : 0);
+        const esp_err_t result = DeviceSchedule::add_alarm_utc(hour24, minute);
+        pending_action = PendingAction::None;
+        DeviceGames::Reply reply{};
+        if (result == ESP_OK) {
+            std::snprintf(reply.speech, sizeof(reply.speech),
+                          "Alarm set for %02d:%02d %s UTC.", hour12, minute,
+                          command == CMD_PM ? "PM" : "AM");
+            reply.sound = "success";
+        } else {
+            std::snprintf(reply.speech, sizeof(reply.speech),
+                          "I need a synchronized clock to save that alarm.");
+            reply.sound = "error";
+        }
+        reply.handled = true;
+        show_reply(reply, true);
+        return true;
+    }
+
+    if (command == CMD_SLEEP) {
+        pending_action = PendingAction::None;
+        return false;
+    }
+    pending_action = PendingAction::None;
+    return false;
 }
 
 void handle_command(const esp_mn_results_t* results) {
@@ -469,7 +721,12 @@ void handle_command(const esp_mn_results_t* results) {
     if (command == CMD_SLEEP) {
         AudioI2S::clear_capture_queue();
         DeviceVoice::end_online_session();
+        pending_action = PendingAction::None;
         sleep_requested.store(true);
+        return;
+    }
+
+    if (handle_pending_command(command, normalized)) {
         return;
     }
 
@@ -478,6 +735,142 @@ void handle_command(const esp_mn_results_t* results) {
     case CMD_LIST_GAMES:
         DeviceGames::list(reply);
         break;
+    case CMD_TIME: {
+        const time_t now = time(nullptr);
+        if (now < VALID_TIME_FLOOR) {
+            std::snprintf(reply.speech, sizeof(reply.speech),
+                          "The clock is not synchronized yet. Connect to Wi-Fi once to set it.");
+            reply.sound = "error";
+        } else {
+            struct tm timeinfo{};
+            char formatted[48]{};
+            if (gmtime_r(&now, &timeinfo) == nullptr ||
+                std::strftime(formatted, sizeof(formatted), "%H:%M UTC", &timeinfo) == 0) {
+                std::snprintf(reply.speech, sizeof(reply.speech), "I could not read the clock.");
+                reply.sound = "error";
+            } else {
+                std::snprintf(reply.speech, sizeof(reply.speech), "The time is %s.", formatted);
+                reply.sound = "success";
+            }
+        }
+        reply.handled = true;
+        show_reply(reply, true);
+        return;
+    }
+    case CMD_DATE: {
+        const time_t now = time(nullptr);
+        if (now < VALID_TIME_FLOOR) {
+            std::snprintf(reply.speech, sizeof(reply.speech),
+                          "The date is unavailable until the clock is synchronized.");
+            reply.sound = "error";
+        } else {
+            struct tm timeinfo{};
+            char formatted[64]{};
+            if (gmtime_r(&now, &timeinfo) == nullptr ||
+                std::strftime(formatted, sizeof(formatted), "%A, %B %d, %Y UTC", &timeinfo) == 0) {
+                std::snprintf(reply.speech, sizeof(reply.speech), "I could not read the date.");
+                reply.sound = "error";
+            } else {
+                std::snprintf(reply.speech, sizeof(reply.speech), "Today is %s.", formatted);
+                reply.sound = "success";
+            }
+        }
+        reply.handled = true;
+        show_reply(reply, true);
+        return;
+    }
+    case CMD_JOKE: {
+        constexpr const char* JOKES[] = {
+            "Why did the computer go to the doctor? It had a virus.",
+            "Why was the math book sad? It had too many problems.",
+            "What do computers eat? Microchips.",
+            "Why did the robot go on vacation? It needed to recharge.",
+            "What is a computer's favorite snack? A byte.",
+        };
+        const size_t joke = esp_random() % (sizeof(JOKES) / sizeof(JOKES[0]));
+        std::snprintf(reply.speech, sizeof(reply.speech), "%s", JOKES[joke]);
+        reply.sound = "success";
+        reply.handled = true;
+        show_reply(reply, true);
+        return;
+    }
+    case CMD_LIST_TODOS: {
+        char items[6][64]{};
+        size_t count = 0;
+        size_t total_count = 0;
+        const esp_err_t result = DeviceStorage::list_todos(items, 5, &count, &total_count);
+        if (result == ESP_OK) {
+            show_list("MY TASKS", "Saved offline tasks", items, count, total_count);
+        } else {
+            std::snprintf(reply.speech, sizeof(reply.speech),
+                          result == ESP_ERR_NOT_FOUND ? "You have no saved tasks." :
+                              "I could not read your saved tasks.");
+            reply.sound = result == ESP_ERR_NOT_FOUND ? "success" : "error";
+            reply.handled = true;
+            show_reply(reply, true);
+            if (result != ESP_ERR_NOT_FOUND && result != ESP_ERR_INVALID_STATE) {
+                ESP_LOGW(TAG, "Cannot list local tasks: %s", esp_err_to_name(result));
+            }
+        }
+        return;
+    }
+    case CMD_LIST_NOTES: {
+        char items[6][64]{};
+        size_t count = 0;
+        size_t total_count = 0;
+        const esp_err_t result = DeviceStorage::list_notes(items, 5, &count, &total_count);
+        if (result == ESP_OK) {
+            show_list("MY NOTES", "Saved offline notes", items, count, total_count);
+        } else {
+            std::snprintf(reply.speech, sizeof(reply.speech),
+                          result == ESP_ERR_NOT_FOUND ? "You have no saved notes." :
+                              "I could not read your saved notes.");
+            reply.sound = result == ESP_ERR_NOT_FOUND ? "success" : "error";
+            reply.handled = true;
+            show_reply(reply, true);
+            if (result != ESP_ERR_NOT_FOUND && result != ESP_ERR_INVALID_STATE) {
+                ESP_LOGW(TAG, "Cannot list local notes: %s", esp_err_to_name(result));
+            }
+        }
+        return;
+    }
+    case CMD_LIST_SCHEDULE: {
+        char items[6][64]{};
+        size_t count = 0;
+        size_t total_count = 0;
+        const esp_err_t result = DeviceSchedule::list(items, 5, &count, &total_count);
+        if (result == ESP_OK) {
+            show_list("REMINDERS", "Upcoming alarms, timers, and reminders", items,
+                      count, total_count);
+        } else {
+            std::snprintf(reply.speech, sizeof(reply.speech),
+                          result == ESP_ERR_NOT_FOUND ? "You have no upcoming reminders." :
+                              "I could not read the local schedule.");
+            reply.sound = result == ESP_ERR_NOT_FOUND ? "success" : "error";
+            reply.handled = true;
+            show_reply(reply, true);
+            if (result != ESP_ERR_NOT_FOUND && result != ESP_ERR_INVALID_STATE) {
+                ESP_LOGW(TAG, "Cannot list local schedule: %s", esp_err_to_name(result));
+            }
+        }
+        return;
+    }
+    case CMD_SET_TIMER:
+        pending_value = 0;
+        prompt_for_local_value(PendingAction::TimerValue, "TIMER",
+                               "Say a number: 1-20, 30, 40, 50, 60, 70, 80, 90, or 100.");
+        return;
+    case CMD_SET_REMINDER:
+        pending_value = 0;
+        prompt_for_local_value(PendingAction::ReminderValue, "REMINDER",
+                               "Say a number: 1-20, 30, 40, 50, 60, 70, 80, 90, or 100.");
+        return;
+    case CMD_SET_ALARM:
+        pending_value = 0;
+        pending_alarm_hour = 0;
+        prompt_for_local_value(PendingAction::AlarmHour, "ALARM",
+                               "Say the hour from one to twelve.");
+        return;
     case CMD_START_TTT:
         DeviceGames::start("tic tac toe", "normal", reply);
         break;
@@ -552,29 +945,29 @@ void handle_command(const esp_mn_results_t* results) {
         reply.handled = true;
         break;
     }
-    case CMD_START_MINER:
-    case CMD_STOP_MINER:
-    case CMD_MINER_STATUS:
-        reply.handled = DeviceMiner::handle_voice_command(normalized, reply.speech,
-                                                          sizeof(reply.speech));
-        if (reply.handled) reply.sound = "success";
+    case CMD_ADD_NOTE: {
+        constexpr const char* prefixes[] = {
+            "take a note about", "add a note about", "remember", "take a note", "add a note",
+        };
+        append_local_item(DeviceStorage::append_note, "note", normalized, prefixes,
+                          sizeof(prefixes) / sizeof(prefixes[0]), reply);
         break;
-    case CMD_ADD_NOTE:
-        if (std::strstr(normalized, "take a note about") == nullptr) {
-            append_local_item(DeviceStorage::append_note, "note", normalized, "remember", reply);
-        } else {
-            append_local_item(DeviceStorage::append_note, "note", normalized, "take a note about", reply);
-        }
+    }
+    case CMD_ADD_TODO: {
+        constexpr const char* prefixes[] = {
+            "add a todo about", "add a task about", "add a todo", "add todo",
+            "create a todo", "make a todo", "add a task", "create a task",
+        };
+        append_local_item(DeviceStorage::append_todo, "task", normalized, prefixes,
+                          sizeof(prefixes) / sizeof(prefixes[0]), reply);
         break;
-    case CMD_ADD_TODO:
-        if (std::strstr(normalized, "add a task about") == nullptr) {
-            append_local_item(DeviceStorage::append_todo, "task", normalized, "add a todo", reply);
-        } else {
-            append_local_item(DeviceStorage::append_todo, "task", normalized, "add a task about", reply);
-        }
-        break;
+    }
     case CMD_ADD_SCHEDULE:
-        append_local_item(DeviceStorage::append_schedule, "schedule item", normalized, "schedule", reply);
+        {
+            constexpr const char* prefixes[] = {"schedule"};
+            append_local_item(DeviceStorage::append_schedule, "schedule item", normalized,
+                              prefixes, sizeof(prefixes) / sizeof(prefixes[0]), reply);
+        }
         break;
     default:
         if (command >= CMD_SUDOKU_CELL && command < CMD_SUDOKU_CELL + 81) {
@@ -620,7 +1013,49 @@ void fetch_task(void*) {
         return;
     }
     bool session_active = false;
+    bool command_speech_active = false;
+    bool command_detected_in_speech = false;
+    bool vad_cache_fed = false;
     int64_t last_activity_us = 0;
+    int64_t last_command_speech_us = 0;
+    std::array<int16_t, MAX_AFE_FRAME_SAMPLES> silence{};
+    auto feed_recognizer = [&](const int16_t* samples, size_t sample_count) -> bool {
+        size_t offset = 0;
+        while (offset < sample_count && !command_detected_in_speech) {
+            const size_t copy_count = std::min(
+                static_cast<size_t>(mn_chunk) - mn_buffered,
+                sample_count - offset);
+            std::memcpy(mn_frame.data() + mn_buffered, samples + offset,
+                        copy_count * sizeof(mn_frame[0]));
+            mn_buffered += copy_count;
+            offset += copy_count;
+            if (mn_buffered != static_cast<size_t>(mn_chunk)) {
+                continue;
+            }
+            const esp_mn_state_t state = multinet_handle->detect(multinet_data, mn_frame.data());
+            mn_buffered = 0;
+            if (state == ESP_MN_STATE_DETECTED) {
+                const esp_mn_results_t* recognized = multinet_handle->get_results(multinet_data);
+                if (recognized != nullptr && recognized->num > 0) {
+                    const esp_err_t display_result = DeviceDisplay::set_state("thinking");
+                    if (display_result != ESP_OK) {
+                        ESP_LOGW(TAG, "Cannot show local thinking state: %s",
+                                 esp_err_to_name(display_result));
+                    }
+                    handle_command(recognized);
+                    command_detected_in_speech = true;
+                    if (sleep_requested.exchange(false)) {
+                        return false;
+                    }
+                    set_listening_display(true);
+                }
+                multinet_handle->clean(multinet_data);
+            } else if (state == ESP_MN_STATE_TIMEOUT) {
+                multinet_handle->clean(multinet_data);
+            }
+        }
+        return true;
+    };
     while (true) {
         afe_fetch_result_t* result = afe_handle->fetch_with_delay(afe_data, pdMS_TO_TICKS(100));
         if (result == nullptr || result->ret_value == ESP_FAIL) {
@@ -630,6 +1065,9 @@ void fetch_task(void*) {
             if (session_active) {
                 session_active = false;
                 mn_buffered = 0;
+                command_speech_active = false;
+                command_detected_in_speech = false;
+                vad_cache_fed = false;
                 multinet_handle->clean(multinet_data);
                 set_listening_display(false);
             }
@@ -640,6 +1078,12 @@ void fetch_task(void*) {
             session_active = true;
             last_activity_us = esp_timer_get_time();
             mn_buffered = 0;
+            command_speech_active = false;
+            command_detected_in_speech = false;
+            vad_cache_fed = false;
+            pending_action = PendingAction::None;
+            pending_value = 0;
+            pending_alarm_hour = 0;
             multinet_handle->clean(multinet_data);
             set_listening_display(true);
             const esp_err_t wake_result = AudioI2S::queue_sound_effect("wake");
@@ -652,59 +1096,87 @@ void fetch_task(void*) {
         if (!session_active) {
             continue;
         }
-        if (result->vad_state == VAD_SPEECH) {
-            last_activity_us = esp_timer_get_time();
-        }
         const int64_t now = esp_timer_get_time();
+        const bool speech = result->vad_state == VAD_SPEECH;
+        if (speech) {
+            last_activity_us = now;
+            last_command_speech_us = now;
+            command_speech_active = true;
+        }
         if (now - last_activity_us >= SESSION_TIMEOUT_US) {
             session_active = false;
             mn_buffered = 0;
+            command_speech_active = false;
+            command_detected_in_speech = false;
+            vad_cache_fed = false;
+            pending_action = PendingAction::None;
+            pending_value = 0;
+            pending_alarm_hour = 0;
             multinet_handle->clean(multinet_data);
             set_listening_display(false);
             ESP_LOGI(TAG, "Offline voice session timed out");
             continue;
         }
-        if (result->data == nullptr || result->data_size <= 0 ||
-            result->data_size % static_cast<int>(sizeof(int16_t)) != 0) {
-            continue;
-        }
-        const size_t result_samples = static_cast<size_t>(result->data_size) / sizeof(int16_t);
-        size_t result_offset = 0;
-        while (result_offset < result_samples) {
-            const size_t copy_count = std::min(
-                static_cast<size_t>(mn_chunk) - mn_buffered,
-                result_samples - result_offset);
-            std::memcpy(mn_frame.data() + mn_buffered, result->data + result_offset,
-                        copy_count * sizeof(mn_frame[0]));
-            mn_buffered += copy_count;
-            result_offset += copy_count;
-            if (mn_buffered == static_cast<size_t>(mn_chunk)) {
-                const esp_mn_state_t state = multinet_handle->detect(multinet_data, mn_frame.data());
+        if (speech && !command_detected_in_speech) {
+            if (!vad_cache_fed && result->vad_cache != nullptr && result->vad_cache_size > 0 &&
+                result->vad_cache_size % static_cast<int>(sizeof(int16_t)) == 0 &&
+                !feed_recognizer(
+                    result->vad_cache,
+                    static_cast<size_t>(result->vad_cache_size) / sizeof(int16_t))) {
+                session_active = false;
+                command_speech_active = false;
+                command_detected_in_speech = false;
+                vad_cache_fed = false;
                 mn_buffered = 0;
-                if (state == ESP_MN_STATE_DETECTED) {
-                    last_activity_us = esp_timer_get_time();
-                    const esp_mn_results_t* recognized = multinet_handle->get_results(multinet_data);
-                    if (recognized != nullptr && recognized->num > 0) {
-                        const esp_err_t display_result = DeviceDisplay::set_state("thinking");
-                        if (display_result != ESP_OK) {
-                            ESP_LOGW(TAG, "Cannot show local thinking state: %s",
-                                     esp_err_to_name(display_result));
-                        }
-                        handle_command(recognized);
-                        if (sleep_requested.exchange(false)) {
-                            session_active = false;
-                            mn_buffered = 0;
-                            multinet_handle->clean(multinet_data);
-                            set_listening_display(false);
-                            continue;
-                        }
-                        set_listening_display(true);
-                    }
-                    multinet_handle->clean(multinet_data);
-                } else if (state == ESP_MN_STATE_TIMEOUT) {
-                    multinet_handle->clean(multinet_data);
-                }
+                multinet_handle->clean(multinet_data);
+                set_listening_display(false);
+                continue;
             }
+            if (result->vad_cache != nullptr && result->vad_cache_size > 0 &&
+                result->vad_cache_size % static_cast<int>(sizeof(int16_t)) == 0) {
+                vad_cache_fed = true;
+            }
+            if (result->data != nullptr && result->data_size > 0 &&
+                result->data_size % static_cast<int>(sizeof(int16_t)) == 0 &&
+                !command_detected_in_speech &&
+                !feed_recognizer(
+                    result->data,
+                    static_cast<size_t>(result->data_size) / sizeof(int16_t))) {
+                session_active = false;
+                command_speech_active = false;
+                command_detected_in_speech = false;
+                vad_cache_fed = false;
+                mn_buffered = 0;
+                multinet_handle->clean(multinet_data);
+                set_listening_display(false);
+                continue;
+            }
+        } else if (!speech && command_speech_active && !command_detected_in_speech &&
+                   result->data_size > 0 &&
+                   result->data_size % static_cast<int>(sizeof(int16_t)) == 0) {
+            size_t remaining = static_cast<size_t>(result->data_size) / sizeof(int16_t);
+            while (remaining > 0) {
+                const size_t count = std::min(remaining, silence.size());
+                if (!feed_recognizer(silence.data(), count)) {
+                    session_active = false;
+                    command_speech_active = false;
+                    command_detected_in_speech = false;
+                    vad_cache_fed = false;
+                    mn_buffered = 0;
+                    multinet_handle->clean(multinet_data);
+                    set_listening_display(false);
+                    break;
+                }
+                remaining -= count;
+            }
+        }
+        if (!speech && command_speech_active &&
+            now - last_command_speech_us >= 1'000'000) {
+            command_speech_active = false;
+            command_detected_in_speech = false;
+            vad_cache_fed = false;
+            mn_buffered = 0;
+            multinet_handle->clean(multinet_data);
         }
     }
 }
@@ -733,9 +1205,15 @@ esp_err_t initialize_recognition() {
     if (!DeviceStorage::speech_models_ready()) {
         return ESP_ERR_NOT_FOUND;
     }
-    srmodel_list_t* models = esp_srmodel_init("/sd/models");
+    char model_root[48]{};
+    const esp_err_t root_result = DeviceStorage::speech_models_root(model_root, sizeof(model_root));
+    if (root_result != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot locate offline speech models: %s", esp_err_to_name(root_result));
+        return root_result;
+    }
+    srmodel_list_t* models = esp_srmodel_init(model_root);
     if (models == nullptr) {
-        ESP_LOGE(TAG, "Cannot initialize ESP-SR models from microSD");
+        ESP_LOGE(TAG, "Cannot initialize ESP-SR models from %s", model_root);
         return ESP_FAIL;
     }
     char* wake_model = esp_srmodel_filter(models, ESP_WN_PREFIX, "wn10_en_heybuddy");
@@ -755,6 +1233,12 @@ esp_err_t initialize_recognition() {
     config->wakenet_mode = DET_MODE_90;
     config->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
     config->afe_linear_gain = 1.0f;
+    config->ns_init = true;
+    config->afe_ns_mode = AFE_NS_MODE_WEBRTC;
+    config->vad_min_speech_ms = 192;
+    config->vad_min_noise_ms = 500;
+    config->vad_delay_ms = 192;
+    config->vad_energy_threshold = -56.0f;
     afe_handle = esp_afe_handle_from_config(config);
     if (afe_handle == nullptr) {
         afe_config_free(config);

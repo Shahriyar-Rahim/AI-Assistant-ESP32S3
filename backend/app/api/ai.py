@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from uuid import uuid4
 
@@ -10,6 +11,7 @@ from sqlalchemy import select
 from app.api.dependencies import require_admin, require_user
 from app.models import AuditLog, Conversation, ConversationMessage, ProviderConfig, User
 from app.services.ai.providers import PROVIDERS, ProviderRequestError, ProviderUnavailable
+from app.services.assistant.personalization import BUDDY_PERSONA_INSTRUCTIONS, learned_instructions
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -120,7 +122,15 @@ async def chat(body: ChatRequest, request: Request, user: User = Depends(require
             .order_by(ConversationMessage.created_at.desc())
             .limit(20)
         ).scalars().all()
-        messages = [{"role": "system", "content": system_prompt}]
+        personalization = await asyncio.to_thread(
+            learned_instructions,
+            request.app.state.db_factory,
+            user_id=user.id,
+        )
+        messages = [{
+            "role": "system",
+            "content": f"{system_prompt}\n{BUDDY_PERSONA_INSTRUCTIONS}\n{personalization}".strip(),
+        }]
         messages.extend({"role": row.role, "content": row.content} for row in reversed(history))
         messages.append({"role": "user", "content": body.message})
         conversation_id = conversation.id

@@ -2,13 +2,21 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 
 from app.models import VoiceInteraction, VoiceLearningProfile
 
 
 class PersonalizationUnavailable(RuntimeError):
     pass
+
+
+BUDDY_PERSONA_INSTRUCTIONS = (
+    "Be Buddy: personable, warm, and emotionally expressive. Use light humor and curiosity when appropriate; "
+    "celebrate good news and respond with calm, sincere empathy when the user explicitly shares difficulty. "
+    "Match the emotional depth to the topic without forcing cheerfulness. Acknowledge feelings without diagnosing, "
+    "assuming private traits, or claiming to literally experience human emotions."
+)
 
 
 def _cipher(settings):
@@ -68,6 +76,11 @@ def learned_instructions(db_factory, *, user_id: str) -> str:
         if profile is None or not profile.enabled or profile.interaction_count == 0:
             return ""
         language = max(profile.language_counts, key=profile.language_counts.get, default="")
+        active_days = db.scalar(
+            select(func.count(func.distinct(func.date(VoiceInteraction.created_at)))).where(
+                VoiceInteraction.user_id == user_id,
+            )
+        ) or 0
         instructions = [
             "Adapt delivery using the user's learned interaction patterns, without inferring sensitive traits.",
         ]
@@ -79,6 +92,16 @@ def learned_instructions(db_factory, *, user_id: str) -> str:
             instructions.append("The user's most frequent spoken language is Bengali; prefer Bengali unless the current request indicates otherwise.")
         elif language == "en":
             instructions.append("The user's most frequent spoken language is English; prefer English unless the current request indicates otherwise.")
+        if active_days >= 2:
+            instructions.append(
+                "Build a gradually more familiar conversational tone across the user's recurring days of use; "
+                "use only explicitly shared or saved details and never invent shared experiences."
+            )
+        if active_days >= 7:
+            instructions.append(
+                "The user has returned over many days; maintain continuity with their learned response-style "
+                "preferences while staying respectful and emotionally honest."
+            )
         return " ".join(instructions)
 
 

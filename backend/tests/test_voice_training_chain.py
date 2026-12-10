@@ -70,13 +70,13 @@ def test_training_appends_daily_patterns_and_activation_keeps_the_chain(monkeypa
     assert speaker.compare_voice(b"wav", activated) == pytest.approx(1.0)
 
 
-def test_legacy_enrollment_remains_active_and_is_readable(monkeypatch) -> None:
+def test_legacy_enrollment_is_readable_but_voice_recognition_starts_off(monkeypatch) -> None:
     monkeypatch.setenv("VOICE_ENCRYPTION_KEY", Fernet.generate_key().decode())
     legacy = Fernet(speaker.os.getenv("VOICE_ENCRYPTION_KEY").encode()).encrypt(_vector(1.0)).decode()
 
     status = speaker.voice_profile_status(legacy)
 
-    assert status["active"] is True
+    assert status["active"] is False
     assert status["training"] is False
     assert status["sample_count"] == 1
     assert status["training_days"] == 0

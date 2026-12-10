@@ -3,16 +3,20 @@ from __future__ import annotations
 import asyncio
 import struct
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TypedDict
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
 from app.main import create_app
-from app.models import User, VoiceEnrollment
+from app.models import Device, User, VoiceEnrollment, VoiceInteraction, VoiceLearningProfile
 from app.services.audio.verification import VerificationResult
 from app.services.assistant import orchestrator
+from app.services.biometric import speaker
+from app.services.assistant.personalization import learned_instructions
 
 
 class _VerificationKwargs(TypedDict):
@@ -93,6 +97,207 @@ def test_owner_matched_voice_command_reaches_action_and_synchronized_tts(tmp_pat
     assert websocket.binary_messages == [bytes(640)]
 
 
+def test_voice_switch_is_saved_per_device_and_selects_matching_tts(tmp_path, monkeypatch) -> None:
+    synthesized: list[tuple[str, str]] = []
+
+    async def synthesize(_text, _model, voice, instructions):
+        synthesized.append((voice, instructions))
+        return bytes(640)
+
+    monkeypatch.setattr(orchestrator, "synthesize_pcm", synthesize)
+    application = create_app(_settings(tmp_path))
+    websocket = RecordingWebSocket()
+    device_id = "voice-choice-device"
+
+    with TestClient(application):
+        with application.state.db_factory() as db:
+            db.add(Device(id=device_id, name="Voice choice test", credential_hash="a" * 64))
+            db.commit()
+        response = asyncio.run(orchestrator._resolve(
+            application, device_id, "test-user", "switch to male voice",
+        ))
+        asyncio.run(orchestrator._speak(application, websocket, device_id, response))
+
+    assert "male voice" in response
+    assert synthesized[0][0] == "onyx"
+    assert "male" in synthesized[0][1].lower()
+    with application.state.db_factory() as db:
+        assert db.get(Device, device_id).config["assistant_voice_gender"] == "male"
+
+
+def test_generic_voice_change_toggles_to_other_voice_and_selects_local_tts(tmp_path, monkeypatch) -> None:
+    selected_genders: list[str] = []
+
+    async def local_tts(_text, _language, gender):
+        selected_genders.append(gender)
+        return bytes(640)
+
+    monkeypatch.setattr(orchestrator, "synthesize_local_pcm", local_tts)
+    settings = replace(_settings(tmp_path), tts_provider="local")
+    application = create_app(settings)
+    websocket = RecordingWebSocket()
+    device_id = "generic-voice-change-device"
+
+    with TestClient(application):
+        with application.state.db_factory() as db:
+            db.add(Device(id=device_id, name="Voice toggle test", credential_hash="a" * 64))
+            db.commit()
+        response = asyncio.run(orchestrator._resolve(
+            application, device_id, "test-user", "change your voice",
+        ))
+        asyncio.run(orchestrator._speak(application, websocket, device_id, response))
+
+    assert "male voice" in response
+    assert selected_genders == ["male"]
+    with application.state.db_factory() as db:
+        assert db.get(Device, device_id).config["assistant_voice_gender"] == "male"
+
+
+def test_voice_preference_avoids_ai_and_unavailable_voice_learning(
+    tmp_path, monkeypatch,
+) -> None:
+    selected_genders: list[str] = []
+
+    async def transcribe(*_args):
+        return "switch to male voice", {
+            "provider": "test",
+            "model": "fixture",
+            "language": "en",
+        }
+
+    async def local_tts(_text, _language, gender):
+        selected_genders.append(gender)
+        return bytes(640)
+
+    def must_not_run(*_args, **_kwargs):
+        raise AssertionError("a direct voice-preference command must bypass fallbacks")
+
+    monkeypatch.setattr(orchestrator, "_transcribe", transcribe)
+    monkeypatch.setattr(orchestrator, "synthesize_local_pcm", local_tts)
+    monkeypatch.setattr(orchestrator, "_schedule_owner_voice_learning", must_not_run)
+    monkeypatch.setattr(orchestrator.private_memory, "route", must_not_run)
+    monkeypatch.setattr(orchestrator.private_memory, "semantic_recall", must_not_run)
+    monkeypatch.setattr(orchestrator, "_ai_fallback", must_not_run)
+    application = create_app(replace(_settings(tmp_path), tts_provider="local"))
+    device_id = "fast-voice-preference-device"
+
+    with TestClient(application):
+        with application.state.db_factory() as db:
+            db.add(Device(id=device_id, name="Fast voice test", credential_hash="a" * 64))
+            db.commit()
+        websocket = RecordingWebSocket()
+        asyncio.run(orchestrator.process_command_audio(
+            application, websocket, device_id, struct.pack("<16000h", *([1000] * 16_000)),
+        ))
+
+    assert selected_genders == ["male"]
+    assert any(
+        message.get("payload", {}).get("text", "").startswith("Done. I'm using a warm male voice")
+        for message in websocket.messages
+    )
+
+
+def test_gemini_tts_uses_gender_specific_voices(tmp_path) -> None:
+    settings = replace(_settings(tmp_path), tts_provider="gemini")
+    assert orchestrator._tts_voice_for_gender(settings, "female") == "Kore"
+    assert orchestrator._tts_voice_for_gender(settings, "male") == "Charon"
+
+
+def test_local_tts_fallback_preserves_saved_device_voice(tmp_path, monkeypatch) -> None:
+    from app.services.tts.openai_api import TTSServiceError
+
+    selected_genders: list[str] = []
+
+    async def cloud_tts_fails(*_args):
+        raise TTSServiceError("cloud unavailable")
+
+    async def local_tts(_text, _language, gender):
+        selected_genders.append(gender)
+        return bytes(640)
+
+    monkeypatch.setattr(orchestrator, "synthesize_pcm", cloud_tts_fails)
+    monkeypatch.setattr(orchestrator, "synthesize_local_pcm", local_tts)
+    application = create_app(_settings(tmp_path))
+    device_id = "local-voice-fallback-device"
+
+    with TestClient(application):
+        with application.state.db_factory() as db:
+            db.add(Device(
+                id=device_id,
+                name="Local voice fallback test",
+                credential_hash="a" * 64,
+                config={"assistant_voice_gender": "male"},
+            ))
+            db.commit()
+        asyncio.run(orchestrator._speak(
+            application, RecordingWebSocket(), device_id, "A short voice fallback test.",
+        ))
+
+    assert selected_genders == ["male"]
+
+
+def test_voice_commands_record_personalization_only_after_opt_in(tmp_path, monkeypatch) -> None:
+    from cryptography.fernet import Fernet
+
+    key = Fernet.generate_key().decode()
+    settings = replace(_settings(tmp_path), voice_encryption_key=key)
+    application = create_app(settings)
+
+    async def transcribe(*_args):
+        return "please help me plan my day", {
+            "provider": "test",
+            "model": "fixture",
+            "language": "en",
+        }
+
+    async def resolve(*_args):
+        return "Sure, let's plan it."
+
+    async def speak(*_args):
+        return None
+
+    monkeypatch.setattr(orchestrator, "_transcribe", transcribe)
+    monkeypatch.setattr(orchestrator, "_resolve", resolve)
+    monkeypatch.setattr(orchestrator, "_speak", speak)
+    monkeypatch.setattr(orchestrator, "_schedule_owner_voice_learning", lambda *_args: None)
+    pcm = struct.pack("<32000h", *([1000] * 32_000))
+
+    with TestClient(application):
+        with application.state.db_factory() as db:
+            owner = db.query(User).filter(User.username == "admin").one()
+            db.add(VoiceLearningProfile(user_id=owner.id, enabled=False))
+            db.commit()
+        asyncio.run(orchestrator.process_command_audio(
+            application, RecordingWebSocket(), "personalization-device", pcm,
+        ))
+        with application.state.db_factory() as db:
+            assert db.query(VoiceInteraction).count() == 0
+            owner = db.query(User).filter(User.username == "admin").one()
+            profile = db.get(VoiceLearningProfile, owner.id)
+            profile.enabled = True
+            db.commit()
+        asyncio.run(orchestrator.process_command_audio(
+            application, RecordingWebSocket(), "personalization-device", pcm,
+        ))
+        with application.state.db_factory() as db:
+            interaction = db.query(VoiceInteraction).one()
+            owner = db.query(User).filter(User.username == "admin").one()
+            interaction.created_at = datetime.now(timezone.utc) - timedelta(days=1)
+            db.commit()
+        asyncio.run(orchestrator.process_command_audio(
+            application, RecordingWebSocket(), "personalization-device", pcm,
+        ))
+        with application.state.db_factory() as db:
+            assert db.query(VoiceInteraction).count() == 2
+            owner = db.query(User).filter(User.username == "admin").one()
+            instructions = learned_instructions(
+                application.state.db_factory,
+                user_id=owner.id,
+            )
+
+    assert "recurring days of use" in instructions
+
+
 def test_missing_owner_profile_can_start_spoken_training(tmp_path: Path, monkeypatch) -> None:
     from cryptography.fernet import Fernet
 
@@ -111,7 +316,8 @@ def test_missing_owner_profile_can_start_spoken_training(tmp_path: Path, monkeyp
     def verification_must_not_run(*_args, **_kwargs):
         raise AssertionError("voice training must be reachable before activation")
 
-    monkeypatch.setenv("VOICE_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    encryption_key = Fernet.generate_key().decode()
+    monkeypatch.setenv("VOICE_ENCRYPTION_KEY", encryption_key)
     monkeypatch.setattr(orchestrator, "_transcribe", transcribe)
     monkeypatch.setattr(orchestrator, "_speak", speak)
     monkeypatch.setattr(orchestrator, "verify_command_audio", verification_must_not_run)
@@ -137,25 +343,33 @@ def test_missing_owner_profile_can_start_spoken_training(tmp_path: Path, monkeyp
     assert not any(message["type"] == "biometric.result" for message in websocket.messages)
 
 
-def test_inactive_recognition_does_not_run_regular_voice_actions(tmp_path: Path, monkeypatch) -> None:
+def test_inactive_recognition_runs_commands_and_schedules_passive_learning(
+    tmp_path: Path, monkeypatch,
+) -> None:
     spoken: list[str] = []
+    learned: list[tuple[str, bytes]] = []
 
     async def transcribe(*_args):
-        return "remember that my door code is 1234", {
+        return "what time is it", {
             "provider": "test",
             "model": "fixture",
             "language": "en",
         }
 
+    async def resolve(_application, _device_id, _user_id, transcript, _websocket):
+        assert transcript == "what time is it"
+        return "It is noon."
+
     async def speak(_application, _websocket, _device_id, text):
         spoken.append(text)
 
-    def action_must_not_run(*_args, **_kwargs):
-        raise AssertionError("ordinary actions must wait until voice recognition is activated")
+    def schedule_learning(_application, user_id, _device_id, pcm):
+        learned.append((user_id, pcm))
 
     monkeypatch.setattr(orchestrator, "_transcribe", transcribe)
     monkeypatch.setattr(orchestrator, "_speak", speak)
-    monkeypatch.setattr(orchestrator, "_resolve", action_must_not_run)
+    monkeypatch.setattr(orchestrator, "_resolve", resolve)
+    monkeypatch.setattr(orchestrator, "_schedule_owner_voice_learning", schedule_learning)
     application = create_app(_settings(tmp_path))
     websocket = RecordingWebSocket()
     pcm = struct.pack("<32000h", *([1000] * 32_000))
@@ -165,9 +379,161 @@ def test_inactive_recognition_does_not_run_regular_voice_actions(tmp_path: Path,
             application, websocket, "inactive-voice-device", pcm,
         ))
 
-    assert len(spoken) == 1
-    assert "recognition is off" in spoken[0]
-    assert not any(message["type"] == "audio.transcription" for message in websocket.messages)
+    assert spoken == ["It is noon."]
+    assert len(learned) == 1
+    assert len(learned[0][0]) > 0
+    assert learned[0][1] == pcm
+    assert any(message["type"] == "audio.transcription" for message in websocket.messages)
+
+
+def test_legacy_voice_profile_does_not_verify_commands_until_security_is_activated(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    from cryptography.fernet import Fernet
+
+    encryption_key = Fernet.generate_key().decode()
+    monkeypatch.setenv("VOICE_ENCRYPTION_KEY", encryption_key)
+    spoken: list[str] = []
+
+    async def transcribe(*_args):
+        return "what time is it", {"provider": "test", "model": "fixture", "language": "en"}
+
+    async def resolve(_application, _device_id, _user_id, _transcript, _websocket):
+        return "It is noon."
+
+    async def speak(_application, _websocket, _device_id, text):
+        spoken.append(text)
+
+    def verification_must_not_run(*_args, **_kwargs):
+        raise AssertionError("legacy enrollment must not enable speaker verification")
+
+    application = create_app(_settings(tmp_path))
+    legacy_embedding = Fernet(encryption_key.encode()).encrypt(
+        struct.pack("<256f", 1.0, *([0.0] * 255))
+    ).decode()
+    pcm = struct.pack("<32000h", *([1000] * 32_000))
+
+    monkeypatch.setattr(orchestrator, "_transcribe", transcribe)
+    monkeypatch.setattr(orchestrator, "_resolve", resolve)
+    monkeypatch.setattr(orchestrator, "_speak", speak)
+    monkeypatch.setattr(orchestrator, "verify_command_audio", verification_must_not_run)
+    monkeypatch.setattr(orchestrator, "_schedule_owner_voice_learning", lambda *_args: None)
+
+    with TestClient(application):
+        with application.state.db_factory() as db:
+            owner = db.query(User).filter(User.username == "admin").one()
+            db.add(VoiceEnrollment(
+                user_id=owner.id,
+                encrypted_embedding=legacy_embedding,
+                model_name="legacy-test",
+            ))
+            db.commit()
+        websocket = RecordingWebSocket()
+        asyncio.run(orchestrator.process_command_audio(
+            application, websocket, "legacy-voice-device", pcm,
+        ))
+
+    assert spoken == ["It is noon."]
+    assert any(message["type"] == "audio.transcription" for message in websocket.messages)
+    assert not any(message["type"] == "biometric.result" for message in websocket.messages)
+
+
+@pytest.mark.parametrize("phrase", ["use voice security", "turn on voice security"])
+def test_voice_security_requires_an_explicit_activation_phrase(phrase: str) -> None:
+    assert orchestrator._voice_training_command(phrase) == "activate"
+
+
+@pytest.mark.parametrize("phrase", ["turn off voice security", "disable voice recognition"])
+def test_voice_security_can_be_explicitly_disabled(phrase: str) -> None:
+    assert orchestrator._voice_training_command(phrase) == "deactivate"
+
+
+def test_active_voice_security_can_be_disabled_without_comparing_the_deactivation_phrase(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    from cryptography.fernet import Fernet
+
+    encryption_key = Fernet.generate_key().decode()
+    monkeypatch.setenv("VOICE_ENCRYPTION_KEY", encryption_key)
+    encrypted_profile = speaker._encode_profile(
+        [(f"2026-01-{day:02}", struct.pack("<256f", 1.0, *([0.0] * 255)))
+         for day in range(1, 8)],
+        active=True,
+        training=False,
+    )
+    spoken: list[str] = []
+
+    async def transcribe(*_args):
+        return "turn off voice security", {
+            "provider": "test", "model": "fixture", "language": "en",
+        }
+
+    async def speak(_application, _websocket, _device_id, text):
+        spoken.append(text)
+
+    def verification_must_not_run(*_args, **_kwargs):
+        raise AssertionError("an explicit security-off request must not be speaker-verified")
+
+    monkeypatch.setattr(orchestrator, "_transcribe", transcribe)
+    monkeypatch.setattr(orchestrator, "_speak", speak)
+    monkeypatch.setattr(orchestrator, "verify_command_audio", verification_must_not_run)
+    application = create_app(_settings(tmp_path))
+    pcm = struct.pack("<32000h", *([1000] * 32_000))
+
+    with TestClient(application):
+        with application.state.db_factory() as db:
+            owner = db.query(User).filter(User.username == "admin").one()
+            db.add(VoiceEnrollment(
+                user_id=owner.id,
+                encrypted_embedding=encrypted_profile,
+                model_name="test",
+            ))
+            db.commit()
+            user_id = owner.id
+
+        asyncio.run(orchestrator.process_command_audio(
+            application, RecordingWebSocket(), "disable-security-device", pcm,
+        ))
+
+        with application.state.db_factory() as db:
+            enrollment = db.get(VoiceEnrollment, user_id)
+            assert enrollment is not None
+            status = speaker.voice_profile_status(enrollment.encrypted_embedding)
+
+    assert not status["active"]
+    assert spoken == ["Voice security is off. I will continue normally and keep learning your voice."]
+
+
+def test_passive_learning_stores_an_encrypted_daily_voice_sample(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    from cryptography.fernet import Fernet
+
+    monkeypatch.setenv("VOICE_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    embedding = struct.pack("<256f", 1.0, *([0.0] * 255))
+    monkeypatch.setattr(speaker, "_embedding", lambda _audio: embedding)
+    monkeypatch.setattr(
+        orchestrator, "append_enrollment_sample", speaker.append_enrollment_sample,
+    )
+    application = create_app(_settings(tmp_path))
+
+    with TestClient(application):
+        with application.state.db_factory() as db:
+            owner = db.query(User).filter(User.username == "admin").one()
+            user_id = owner.id
+
+        pcm = struct.pack("<48000h", *([1000] * 48_000))
+        orchestrator._learn_owner_voice_sample(application, user_id, "voice-device", pcm)
+
+        with application.state.db_factory() as db:
+            enrollment = db.get(VoiceEnrollment, user_id)
+            assert enrollment is not None
+            status = speaker.voice_profile_status(enrollment.encrypted_embedding)
+
+    assert not status["active"]
+    assert status["training"]
+    assert status["sample_count"] == 1
+    assert status["training_days"] == 1
 
 
 def test_owner_filter_compares_only_primary_admin_embedding(tmp_path: Path, monkeypatch) -> None:

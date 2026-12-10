@@ -27,6 +27,7 @@ def make_app(device_config=None):
     settings = SimpleNamespace(boot_briefing=True, wake_weather=True, news_default_country="US")
     return SimpleNamespace(state=SimpleNamespace(
         db_factory=factory, settings=settings, home_tasks={}, audio_echo_until={}, device_games={}, devices={},
+        wake_greeting_counts={},
         pending_todo_lists={}, pending_notes={}, pending_reminders={}, pending_calendar_events={}, pending_alarms={}, pending_suggestions={}, relisten={},
     ))
 
@@ -102,6 +103,17 @@ def test_nothing_pending_glance():
     agenda = {kind: [] for kind in presenter._SECTION_ORDER}
     scene = presenter.glance_scene(agenda, timezone.utc)
     assert scene.detail == "ALL CLEAR" and "nothing pending" in scene.speech
+
+
+def test_wake_greeting_cycles_through_short_acknowledgements(recorder):
+    app = make_app()
+    run(presenter.run_wake_greeting(app, object(), "dev"))
+    run(presenter.run_wake_greeting(app, object(), "dev"))
+    run(presenter.run_wake_greeting(app, object(), "dev"))
+
+    replies = recorder["spoken"]
+    assert replies == ["Yes? I'm here.", "Hmm, I'm listening.", "I'm here. Go ahead."]
+    assert all(len(reply.split()) <= 5 for reply in replies)
 
 
 def test_news_request_shows_each_headline(recorder, monkeypatch):

@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -14,7 +13,6 @@
 #include "cJSON.h"
 #include "device_display.h"
 #include "device_games.h"
-#include "device_miner.h"
 #include "device_schedule.h"
 #include "device_storage.h"
 #include "device_voice.h"
@@ -55,9 +53,6 @@ namespace
     constexpr EventBits_t CONNECTED_BIT = BIT0;
     constexpr EventBits_t START_AP_BIT = BIT1;
     constexpr EventBits_t WEBSOCKET_READY_BIT = BIT2;
-    constexpr EventBits_t AUDIO_PAUSE_REQUEST_BIT = BIT3;
-    constexpr EventBits_t AUDIO_PAUSED_BIT = BIT4;
-    constexpr EventBits_t AUDIO_RESUME_REQUEST_BIT = BIT5;
 
     constexpr size_t AUDIO_HEADER_SIZE = 25;
     constexpr size_t MAX_AUDIO_FRAME_SAMPLES = HardwareConfig::Audio::CAPTURE_SAMPLES * 4;
@@ -141,9 +136,6 @@ namespace
     alignas(int16_t) char control_buffer[CONTROL_BUFFER_SIZE];
     size_t control_buffer_used = 0;
     std::atomic_bool microphone_stream_enabled{true};
-    std::atomic_bool audio_streaming_paused{false};
-    std::atomic_bool audio_uplink_quiesced{false};
-    AudioUplinkBuffers *audio_uplink_buffers = nullptr;
     std::atomic<uint32_t> next_audio_sequence{0};
     std::array<ReplayFrame, REPLAY_WINDOW_SIZE> replay_window{};
     QueueHandle_t replay_requests = nullptr;
@@ -1477,7 +1469,6 @@ o.textContent=await r.text();}
     {
         if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED)
         {
-            DeviceMiner::wifi_disconnected();
             if (wifi_events != nullptr)
                 xEventGroupClearBits(wifi_events, CONNECTED_BIT);
             const auto *disconnect = static_cast<const wifi_event_sta_disconnected_t *>(event_data);
@@ -1512,7 +1503,6 @@ o.textContent=await r.text();}
         }
         else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP)
         {
-            DeviceMiner::wifi_connected();
             wifi_retry_count = 0;
             if (wifi_events != nullptr)
                 xEventGroupSetBits(wifi_events, CONNECTED_BIT);
@@ -2120,13 +2110,6 @@ o.textContent=await r.text();}
         uint32_t requested_replay = 0;
         while (true)
         {
-            if (audio_streaming_paused.load())
-            {
-                audio_uplink_quiesced.store(true);
-                ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-                audio_uplink_quiesced.store(false);
-                continue;
-            }
             if (websocket != nullptr && (xEventGroupGetBits(websocket_events) & WEBSOCKET_READY_BIT) != 0 &&
                 xQueueReceive(replay_requests, &requested_replay, 0) == pdTRUE)
             {
@@ -2209,14 +2192,13 @@ o.textContent=await r.text();}
 
     esp_err_t start_audio_uplink_worker()
     {
-        if (audio_uplink_task_handle != nullptr || audio_streaming_paused.load())
+        if (audio_uplink_task_handle != nullptr)
             return ESP_OK;
         auto *buffer_memory = heap_caps_calloc(
             1, sizeof(AudioUplinkBuffers), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (buffer_memory == nullptr)
             return ESP_ERR_NO_MEM;
         auto *buffers = new (buffer_memory) AudioUplinkBuffers{};
-        audio_uplink_quiesced.store(false);
         if (xTaskCreateWithCaps(audio_uplink_task, "audio_uplink", AUDIO_UPLINK_STACK_BYTES,
                                 buffers, configMAX_PRIORITIES - 4,
                                 &audio_uplink_task_handle,
@@ -2227,7 +2209,6 @@ o.textContent=await r.text();}
             heap_caps_free(buffer_memory);
             return ESP_ERR_NO_MEM;
         }
-        audio_uplink_buffers = buffers;
         return ESP_OK;
     }
 
@@ -2306,11 +2287,6 @@ o.textContent=await r.text();}
             const char *setup_items[] = {ssid_line, password_line, "Open 192.168.4.1"};
             DeviceDisplay::set_dashboard("notifications", "SETUP MODE", "Join Wi-Fi, open page",
                                          setup_items, 3, 0, 0, 0, 0, 0, nullptr);
-            const esp_err_t schedule_result = DeviceSchedule::start(report_schedule_fired);
-            if (schedule_result != ESP_OK)
-            {
-                ESP_LOGE(TAG, "Cannot start local scheduler: %s", esp_err_to_name(schedule_result));
-            }
             if (portal_session)
             {
                 vTaskDelay(pdMS_TO_TICKS(PORTAL_SESSION_TIMEOUT_MS));
@@ -2341,12 +2317,6 @@ o.textContent=await r.text();}
             ESP_LOGI(TAG, "Setup access point started after station timeout; SSID: %s; dashboard: http://192.168.4.1/",
                      setup_ssid);
         }
-        const esp_err_t schedule_result = DeviceSchedule::start(report_schedule_fired);
-        if (schedule_result != ESP_OK)
-        {
-            ESP_LOGE(TAG, "Cannot start local scheduler: %s", esp_err_to_name(schedule_result));
-        }
-
         {
             esp_sntp_config_t sntp_config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
             esp_err_t time_result = esp_netif_sntp_init(&sntp_config);
@@ -2379,7 +2349,7 @@ o.textContent=await r.text();}
         {
             const EventBits_t bits = xEventGroupWaitBits(
                 wifi_events,
-                CONNECTED_BIT | START_AP_BIT | AUDIO_PAUSE_REQUEST_BIT | AUDIO_RESUME_REQUEST_BIT,
+                CONNECTED_BIT | START_AP_BIT,
                 pdFALSE, pdFALSE, pdMS_TO_TICKS(2000));
 
             if ((bits & START_AP_BIT) != 0)
@@ -2396,42 +2366,6 @@ o.textContent=await r.text();}
                     const char *setup_items[] = {ssid_line, password_line, "Open 192.168.4.1"};
                     DeviceDisplay::set_dashboard("notifications", "SETUP MODE", "Wi-Fi lost. Join AP",
                                                  setup_items, 3, 0, 0, 0, 0, 0, nullptr);
-                }
-            }
-
-            if (audio_streaming_paused.load())
-            {
-                if (websocket != nullptr)
-                {
-                    xSemaphoreTake(websocket_send_mutex, portMAX_DELAY);
-                    esp_websocket_client_stop(websocket);
-                    esp_websocket_client_destroy(websocket);
-                    websocket = nullptr;
-                    xSemaphoreGive(websocket_send_mutex);
-                    xEventGroupClearBits(websocket_events, WEBSOCKET_READY_BIT);
-                }
-                xEventGroupSetBits(wifi_events, AUDIO_PAUSED_BIT);
-                xEventGroupWaitBits(wifi_events, AUDIO_RESUME_REQUEST_BIT,
-                                    pdTRUE, pdTRUE, portMAX_DELAY);
-                xEventGroupClearBits(wifi_events, AUDIO_PAUSE_REQUEST_BIT | AUDIO_PAUSED_BIT);
-                const esp_err_t audio_worker_result = start_audio_uplink_worker();
-                if (audio_worker_result != ESP_OK)
-                {
-                    ESP_LOGE(TAG, "Cannot restore audio uplink worker: %s",
-                             esp_err_to_name(audio_worker_result));
-                }
-                continue;
-            }
-            if ((bits & AUDIO_RESUME_REQUEST_BIT) != 0)
-                xEventGroupClearBits(wifi_events, AUDIO_RESUME_REQUEST_BIT);
-
-            if (audio_uplink_task_handle == nullptr)
-            {
-                const esp_err_t audio_worker_result = start_audio_uplink_worker();
-                if (audio_worker_result != ESP_OK)
-                {
-                    ESP_LOGE(TAG, "Cannot restore audio uplink worker: %s",
-                             esp_err_to_name(audio_worker_result));
                 }
             }
 
@@ -2653,64 +2587,6 @@ namespace DeviceNetwork
                auth_length > 0 && auth_length < static_cast<int>(authorization_capacity);
     }
 
-    esp_err_t post_miner_event(const char *json, size_t length)
-    {
-        if (json == nullptr || length == 0 || length > 1024)
-            return ESP_ERR_INVALID_ARG;
-
-        DeviceConfig current_config{};
-        if (xSemaphoreTake(config_mutex, pdMS_TO_TICKS(100)) != pdTRUE)
-            return ESP_ERR_TIMEOUT;
-        current_config = config;
-        xSemaphoreGive(config_mutex);
-
-        if (!saved_config_loaded || !station_configured ||
-            current_config.device_token[0] == '\0' ||
-            wifi_events == nullptr || (xEventGroupGetBits(wifi_events) & CONNECTED_BIT) == 0)
-            return ESP_ERR_INVALID_STATE;
-
-        for (const char *ch = current_config.device_id.data(); *ch != '\0'; ++ch)
-        {
-            if (!(std::isalnum(static_cast<unsigned char>(*ch)) || *ch == '.' || *ch == '_' || *ch == '-'))
-                return ESP_ERR_INVALID_ARG;
-        }
-
-        char base[192]{};
-        char url[320]{};
-        char authorization[160]{};
-        if (!make_http_base_url(base, sizeof(base)))
-            return ESP_ERR_INVALID_STATE;
-        const int url_length = std::snprintf(
-            url, sizeof(url), "%s/api/v1/miner/devices/%s/events", base, current_config.device_id.data());
-        const int auth_length = std::snprintf(
-            authorization, sizeof(authorization), "Bearer %s", current_config.device_token.data());
-        if (url_length <= 0 || url_length >= static_cast<int>(sizeof(url)) ||
-            auth_length <= 0 || auth_length >= static_cast<int>(sizeof(authorization)))
-            return ESP_ERR_INVALID_SIZE;
-
-        esp_http_client_config_t http_config{};
-        http_config.url = url;
-        http_config.method = HTTP_METHOD_POST;
-        http_config.timeout_ms = 5000;
-        http_config.crt_bundle_attach = esp_crt_bundle_attach;
-        esp_http_client_handle_t client = esp_http_client_init(&http_config);
-        if (client == nullptr)
-            return ESP_ERR_NO_MEM;
-
-        esp_err_t result = esp_http_client_set_header(client, "Authorization", authorization);
-        if (result == ESP_OK)
-            result = esp_http_client_set_header(client, "Content-Type", "application/json");
-        if (result == ESP_OK)
-            result = esp_http_client_set_post_field(client, json, static_cast<int>(length));
-        if (result == ESP_OK)
-            result = esp_http_client_perform(client);
-        const int status_code = result == ESP_OK ? esp_http_client_get_status_code(client) : 0;
-        esp_http_client_cleanup(client);
-        if (result != ESP_OK)
-            return result;
-        return status_code == 200 ? ESP_OK : ESP_FAIL;
-    }
-
     esp_err_t start()
     {
         if (config_mutex == nullptr)
@@ -2728,6 +2604,9 @@ namespace DeviceNetwork
         }
         if (result != ESP_OK)
             return result;
+        const esp_err_t schedule_result = DeviceSchedule::start(report_schedule_fired);
+        if (schedule_result != ESP_OK)
+            ESP_LOGE(TAG, "Cannot start local scheduler: %s", esp_err_to_name(schedule_result));
         result = esp_netif_init();
         if (result != ESP_OK && result != ESP_ERR_INVALID_STATE)
             return result;
@@ -2799,68 +2678,6 @@ namespace DeviceNetwork
         const EventBits_t bits = xEventGroupWaitBits(
             wifi_events, CONNECTED_BIT, pdFALSE, pdTRUE, pdMS_TO_TICKS(timeout_ms));
         return (bits & CONNECTED_BIT) != 0 ? ESP_OK : ESP_ERR_TIMEOUT;
-    }
-
-    esp_err_t pause_audio_streaming()
-    {
-        if (wifi_events == nullptr)
-            return ESP_ERR_INVALID_STATE;
-        audio_streaming_paused.store(true);
-        esp_err_t result = AudioI2S::set_capture_enabled(false);
-        if (result != ESP_OK)
-        {
-            audio_streaming_paused.store(false);
-            return result;
-        }
-        AudioI2S::clear_capture_queue();
-        xEventGroupSetBits(wifi_events, AUDIO_PAUSE_REQUEST_BIT);
-
-        TaskHandle_t audio_task = audio_uplink_task_handle;
-        if (audio_task != nullptr)
-        {
-            const TickType_t started = xTaskGetTickCount();
-            while (!audio_uplink_quiesced.load())
-            {
-                if (xTaskGetTickCount() - started >= pdMS_TO_TICKS(3500))
-                {
-                    audio_streaming_paused.store(false);
-                    xTaskNotifyGive(audio_task);
-                    resume_audio_streaming();
-                    return ESP_ERR_TIMEOUT;
-                }
-                vTaskDelay(pdMS_TO_TICKS(10));
-            }
-            vTaskDeleteWithCaps(audio_task);
-            audio_uplink_task_handle = nullptr;
-            audio_uplink_quiesced.store(false);
-            if (audio_uplink_buffers != nullptr)
-            {
-                audio_uplink_buffers->~AudioUplinkBuffers();
-                heap_caps_free(audio_uplink_buffers);
-                audio_uplink_buffers = nullptr;
-            }
-        }
-
-        const EventBits_t bits = xEventGroupWaitBits(
-            wifi_events, AUDIO_PAUSED_BIT, pdFALSE, pdTRUE, pdMS_TO_TICKS(3500));
-        if ((bits & AUDIO_PAUSED_BIT) == 0)
-        {
-            resume_audio_streaming();
-            return ESP_ERR_TIMEOUT;
-        }
-        return ESP_OK;
-    }
-
-    esp_err_t resume_audio_streaming()
-    {
-        if (wifi_events == nullptr)
-            return ESP_ERR_INVALID_STATE;
-        audio_streaming_paused.store(false);
-        const esp_err_t capture_result =
-            AudioI2S::set_capture_enabled(microphone_stream_enabled.load());
-        xEventGroupClearBits(wifi_events, AUDIO_PAUSE_REQUEST_BIT | AUDIO_PAUSED_BIT);
-        xEventGroupSetBits(wifi_events, AUDIO_RESUME_REQUEST_BIT);
-        return capture_result;
     }
 
 }

@@ -23,6 +23,11 @@ _HOME = re.compile(
     r"\b(?:go|take me|bring me|get me|back|return|switch|navigate)\b.*\b(?:home|homepage|home page|home screen|main screen|main page|home bar)\b|"
     r"^(?:home|go home|show home|show me home)\s*$"
 )
+_GAME_EXIT = re.compile(
+    r"^(?:(?:please|hey assistant)\s+)?(?:"
+    r"(?:(?:close|quit|exit|cancel|end|stop|leave)\s+(?:(?:the|this|current)\s+)?game)|"
+    r"(?:stop playing|i am done|im done|no more|enough|cancel|stop|quit|exit|close))$"
+)
 _START_VERB = r"(?:play|start|begin|open|launch|let'?s\s+play|lets\s+play)"
 _EXTRA_NAMES = {
     "guess the number": "number_guessing",
@@ -83,6 +88,8 @@ def _fuzzy_game(requested: str) -> str | None:
 def parse_game_command(text: str, active: bool) -> tuple[str, str | None] | None:
     """Returns (action, game) for list/start requests, or None when the text is ordinary input."""
     lowered = _normalize(text)
+    if active and _GAME_EXIT.fullmatch(lowered):
+        return "stop", None
     if active and _HOME.search(lowered):
         return "stop", None
     if _LIST.search(lowered):

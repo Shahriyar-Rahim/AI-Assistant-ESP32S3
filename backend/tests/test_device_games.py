@@ -13,6 +13,13 @@ def test_parse_commands():
     assert dg.parse_game_command("what time is it", False) is None
 
 
+def test_active_game_exit_phrases_are_specific():
+    for phrase in ("close the game", "quit this game", "exit game", "cancel", "stop"):
+        assert dg.parse_game_command(phrase, True) == ("stop", None)
+    for phrase in ("cancel timer", "close the window", "pass"):
+        assert dg.parse_game_command(phrase, True) is None
+
+
 def test_local_random_utilities_and_continuation():
     assert dg.parse_game_command("roll a die", False) == ("start", "dice")
     assert dg.parse_game_command("spin the roulette wheel", False) == ("start", "roulette")

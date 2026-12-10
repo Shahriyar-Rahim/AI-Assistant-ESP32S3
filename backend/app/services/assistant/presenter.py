@@ -21,6 +21,13 @@ HOLD_SECONDS = 8.0
 SCENE_PAUSE_SECONDS = 0.5
 SETTLE_SECONDS = 3.0
 _SECTION_ORDER = ("alarms", "reminders", "todos", "events", "notifications")
+_WAKE_ACKNOWLEDGEMENTS = (
+    "Yes? I'm here.",
+    "Hmm, I'm listening.",
+    "I'm here. Go ahead.",
+    "Yes, go ahead.",
+    "Ready when you are.",
+)
 _CREATE_WORDS = re.compile(
     r"\b(set|create|add|make|schedule|new|take|write|remind me|delete|remove|cancel|clear|complete|finish|mark|snooze)\b"
 )
@@ -406,9 +413,11 @@ async def run_boot_briefing(application, websocket, device_id: str) -> None:
 
 async def run_wake_greeting(application, websocket, device_id: str) -> None:
     orchestrator = _orchestrator()
-    greeting = "Hi, I'm Buddy. Good to hear you."
-    tail = "I'm listening now. What would you like to know?"
-    await orchestrator._speak(application, websocket, device_id, f"{greeting} {tail}")
+    counts = application.state.wake_greeting_counts
+    index = counts.get(device_id, 0)
+    counts[device_id] = index + 1
+    greeting = _WAKE_ACKNOWLEDGEMENTS[index % len(_WAKE_ACKNOWLEDGEMENTS)]
+    await orchestrator._speak(application, websocket, device_id, greeting)
 
 
 def _parse_time(text: str, zone: tzinfo, now: datetime) -> datetime | None:
