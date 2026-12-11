@@ -44,15 +44,17 @@ def _synthesize(text: str, voice: str) -> bytes:
 
 
 def piper_model_path(gender: str = "female") -> Path | None:
+    voices_dir = Path(__file__).resolve().parents[3] / "voices"
     if gender == "male":
-        configured = os.getenv("PIPER_VOICE_MODEL_MALE", "").strip()
+        configured = os.getenv("PIPER_VOICE_MODEL_MALE", os.getenv("PIPER_VOICE_MODEL", "")).strip()
         if not configured:
             return None
         path = Path(configured).expanduser()
-        return path if path.is_file() else None
-    configured = os.getenv("PIPER_VOICE_MODEL_FEMALE", os.getenv("PIPER_VOICE_MODEL", "")).strip()
-    default = Path(__file__).resolve().parents[3] / "voices" / "en_US-amy-medium.onnx"
-    path = Path(configured).expanduser() if configured else default
+    else:
+        configured = os.getenv("PIPER_VOICE_MODEL_FEMALE", "").strip()
+        path = Path(configured).expanduser() if configured else voices_dir / "en_US-amy-medium.onnx"
+    if not path.is_absolute():
+        path = voices_dir.parent / path
     return path if path.is_file() else None
 
 

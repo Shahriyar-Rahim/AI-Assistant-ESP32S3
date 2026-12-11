@@ -16,6 +16,7 @@
 #include "esp_afe_sr_iface.h"
 #include "esp_afe_sr_models.h"
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_mn_iface.h"
@@ -26,6 +27,7 @@
 #include "esp_wn_models.h"
 #include "model_path.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
@@ -39,6 +41,8 @@ constexpr size_t MAX_MN_FRAME_SAMPLES = 1024;
 constexpr size_t MAX_KNOWLEDGE_TERMS = 17;
 constexpr size_t PROMPT_FILENAME_LENGTH = 32;
 constexpr int64_t VALID_TIME_FLOOR = 1'700'000'000;
+constexpr size_t MIN_SR_DMA_FREE_BYTES = 24 * 1024;
+constexpr size_t MIN_SR_DMA_LARGEST_BLOCK_BYTES = 12 * 1024;
 
 enum Command : int {
     CMD_LIST_GAMES = 1,
@@ -69,6 +73,8 @@ enum Command : int {
     CMD_SET_TIMER,
     CMD_SET_REMINDER,
     CMD_SET_ALARM,
+    CMD_STORAGE_STATUS,
+    CMD_LIST_USB,
     CMD_GAME_INPUT = 100,
     CMD_ROCK = 150,
     CMD_PAPER,
@@ -106,25 +112,24 @@ struct Phrase {
 
 constexpr Phrase BASE_PHRASES[] = {
     {CMD_LIST_GAMES, "what games do you have"},
-    {CMD_LIST_GAMES, "list games"},
     {CMD_START_TTT, "play tic tac toe"},
     {CMD_STOP_GAME, "exit the game"},
+    {CMD_STOP_GAME, "close the game"},
     {CMD_START_RPS, "play rock paper scissors"},
     {CMD_START_NUMBER, "play number guessing"},
     {CMD_START_TRIVIA, "play trivia"},
     {CMD_START_HANGMAN, "play hangman"},
     {CMD_START_WORD, "play word association"},
     {CMD_START_SUDOKU, "play sudoku"},
-    {CMD_STOP_GAME, "close the game"},
     {CMD_START_DICE, "play dice"},
     {CMD_START_ROULETTE, "play roulette"},
     {CMD_START_SYMBOLS, "play decision symbols"},
     {CMD_ONLINE, "ask online"},
-    {CMD_STOP_GAME, "quit the game"},
     {CMD_SLEEP, "go to sleep"},
     {CMD_SLEEP, "stop listening"},
-    {CMD_STOP_GAME, "stop game"},
+    {CMD_STOP_GAME, "quit the game"},
     {CMD_STOP_GAME, "stop"},
+    {CMD_STOP_GAME, "stop game"},
     {CMD_RESTART_GAME, "play again"},
     {CMD_ADD_NOTE, "remember"},
     {CMD_ADD_NOTE, "take a note"},
@@ -138,13 +143,14 @@ constexpr Phrase BASE_PHRASES[] = {
     {CMD_LIST_TODOS, "list my tasks"},
     {CMD_STOP_GAME, "cancel the game"},
     {CMD_LIST_NOTES, "list my notes"},
-    {CMD_LIST_NOTES, "show my notes"},
     {CMD_LIST_SCHEDULE, "list my reminders"},
     {CMD_LIST_SCHEDULE, "list my alarms"},
     {CMD_LIST_SCHEDULE, "list timers"},
     {CMD_SET_TIMER, "set a timer"},
     {CMD_SET_REMINDER, "set a reminder"},
     {CMD_SET_ALARM, "set an alarm"},
+    {CMD_STORAGE_STATUS, "check storage"},
+    {CMD_LIST_USB, "list usb files"},
 };
 
 struct TodoPhrase {
@@ -256,6 +262,7 @@ enum class PendingAction : uint8_t {
 
 std::atomic_bool recognition_ready{false};
 std::atomic_bool model_waiter_created{false};
+std::atomic_bool retryable_model_memory_failure{false};
 std::atomic_bool sleep_requested{false};
 std::atomic_bool online_session_active{false};
 std::atomic<int64_t> forward_until_us{0};
@@ -395,7 +402,7 @@ void feed_task(void*) {
     if (chunk_size <= 0 || static_cast<size_t>(chunk_size) > frame.size() || channels != 1) {
         ESP_LOGE(TAG, "Unsupported AFE input shape (chunk=%d, channels=%d)", chunk_size, channels);
         recognition_ready.store(false);
-        vTaskDelete(nullptr);
+        vTaskDeleteWithCaps(nullptr);
         return;
     }
 
@@ -855,6 +862,58 @@ void handle_command(const esp_mn_results_t* results) {
         }
         return;
     }
+    case CMD_STORAGE_STATUS: {
+        const bool usb_ready = DeviceStorage::usb_msc_available();
+        const bool sd_ready = DeviceStorage::sd_card_available();
+        if (usb_ready && sd_ready) {
+            std::snprintf(reply.speech, sizeof(reply.speech),
+                          "The USB drive and microSD card are both connected.");
+        } else if (usb_ready) {
+            std::snprintf(reply.speech, sizeof(reply.speech),
+                          "The USB drive is connected. The microSD card is not detected.");
+        } else if (sd_ready) {
+            std::snprintf(reply.speech, sizeof(reply.speech),
+                          "The microSD card is connected. The USB drive is not detected.");
+        } else {
+            std::snprintf(reply.speech, sizeof(reply.speech),
+                          "I cannot detect a USB drive or microSD card.");
+        }
+        reply.sound = usb_ready || sd_ready ? "success" : "error";
+        reply.handled = true;
+        show_reply(reply, true);
+        return;
+    }
+    case CMD_LIST_USB: {
+        DeviceStorage::SdDirectoryEntry entries[6]{};
+        size_t count = 0;
+        const esp_err_t result = DeviceStorage::list_usb_directory(
+            "", entries, 5, &count);
+        if (result == ESP_OK) {
+            char items[6][64]{};
+            for (size_t index = 0; index < count; ++index) {
+                if (entries[index].is_directory) {
+                    std::snprintf(items[index], sizeof(items[index]), "Folder: %.55s",
+                                  entries[index].name);
+                } else {
+                    std::snprintf(items[index], sizeof(items[index]), "%.63s",
+                                  entries[index].name);
+                }
+            }
+            show_list("USB DRIVE", "Files at /usb", items, count, count);
+        } else {
+            std::snprintf(reply.speech, sizeof(reply.speech),
+                          result == ESP_ERR_INVALID_STATE
+                              ? "No USB drive is mounted."
+                              : "I could not read the USB drive.");
+            reply.sound = "error";
+            reply.handled = true;
+            show_reply(reply, true);
+            if (result != ESP_ERR_INVALID_STATE && result != ESP_ERR_NOT_FOUND) {
+                ESP_LOGW(TAG, "Cannot list USB drive: %s", esp_err_to_name(result));
+            }
+        }
+        return;
+    }
     case CMD_SET_TIMER:
         pending_value = 0;
         prompt_for_local_value(PendingAction::TimerValue, "TIMER",
@@ -936,7 +995,8 @@ void handle_command(const esp_mn_results_t* results) {
             std::snprintf(reply.speech, sizeof(reply.speech), "%s", answer);
             reply.sound = "success";
         } else {
-            std::snprintf(reply.speech, sizeof(reply.speech), "I could not find that in the SD knowledge base.");
+            std::snprintf(reply.speech, sizeof(reply.speech),
+                          "I could not find that in the local SD or USB knowledge base.");
             reply.sound = "error";
             if (search_result != ESP_ERR_NOT_FOUND) {
                 ESP_LOGW(TAG, "SD knowledge search failed: %s", esp_err_to_name(search_result));
@@ -1009,7 +1069,7 @@ void fetch_task(void*) {
     if (mn_chunk <= 0 || static_cast<size_t>(mn_chunk) > mn_frame.size()) {
         ESP_LOGE(TAG, "Unsupported MultiNet input frame size: %d", mn_chunk);
         recognition_ready.store(false);
-        vTaskDelete(nullptr);
+        vTaskDeleteWithCaps(nullptr);
         return;
     }
     bool session_active = false;
@@ -1189,21 +1249,34 @@ void model_wait_task(void*) {
         }
         const esp_err_t result = initialize_recognition();
         if (result != ESP_OK) {
+            if (retryable_model_memory_failure.load()) {
+                ESP_LOGW(TAG, "Waiting for internal DMA memory before loading offline speech models");
+                continue;
+            }
             ESP_LOGE(TAG, "Offline voice initialization after card insertion failed: %s",
                      esp_err_to_name(result));
         }
         break;
     }
     model_waiter_created.store(false);
-    vTaskDelete(nullptr);
+    vTaskDeleteWithCaps(nullptr);
 }
 
 esp_err_t initialize_recognition() {
+    retryable_model_memory_failure.store(false);
     if (recognition_ready.load()) {
         return ESP_OK;
     }
     if (!DeviceStorage::speech_models_ready()) {
         return ESP_ERR_NOT_FOUND;
+    }
+    const size_t dma_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    const size_t dma_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    if (dma_free < MIN_SR_DMA_FREE_BYTES || dma_largest < MIN_SR_DMA_LARGEST_BLOCK_BYTES) {
+        retryable_model_memory_failure.store(true);
+        ESP_LOGW(TAG, "Deferring ESP-SR startup: internal DMA heap free=%u largest=%u bytes",
+                 static_cast<unsigned>(dma_free), static_cast<unsigned>(dma_largest));
+        return ESP_ERR_NO_MEM;
     }
     char model_root[48]{};
     const esp_err_t root_result = DeviceStorage::speech_models_root(model_root, sizeof(model_root));
@@ -1228,7 +1301,7 @@ esp_err_t initialize_recognition() {
         ESP_LOGE(TAG, "Cannot allocate ESP-SR AFE configuration");
         return ESP_ERR_NO_MEM;
     }
-    config->wakenet_init = true;
+    config->wakenet_init = false;
     config->wakenet_model_name = wake_model;
     config->wakenet_mode = DET_MODE_90;
     config->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
@@ -1250,6 +1323,13 @@ esp_err_t initialize_recognition() {
     if (afe_data == nullptr) {
         ESP_LOGE(TAG, "Cannot create ESP-SR AFE instance");
         return ESP_ERR_NO_MEM;
+    }
+    if (afe_handle->add_wakenet_model == nullptr ||
+        afe_handle->add_wakenet_model(afe_data, wake_model) <= 0) {
+        afe_handle->destroy(afe_data);
+        afe_data = nullptr;
+        ESP_LOGE(TAG, "AFE could not load required WakeNet model '%s'", wake_model);
+        return ESP_ERR_NOT_FOUND;
     }
 
     multinet_handle = esp_mn_handle_from_name(command_model);
@@ -1283,12 +1363,15 @@ esp_err_t initialize_recognition() {
 
     prompt_queue = xQueueCreate(4, PROMPT_FILENAME_LENGTH);
     if (prompt_queue == nullptr ||
-        xTaskCreate(prompt_task, "voice_prompt", 4096, nullptr, 4, nullptr) != pdPASS) {
+        xTaskCreateWithCaps(prompt_task, "voice_prompt", 4096, nullptr, 4, nullptr,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         ESP_LOGE(TAG, "Cannot create offline prompt worker");
         return ESP_ERR_NO_MEM;
     }
-    if (xTaskCreate(feed_task, "voice_feed", 6144, nullptr, 6, nullptr) != pdPASS ||
-        xTaskCreate(fetch_task, "voice_fetch", 8192, nullptr, 6, nullptr) != pdPASS) {
+    if (xTaskCreateWithCaps(feed_task, "voice_feed", 6144, nullptr, 6, nullptr,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS ||
+        xTaskCreateWithCaps(fetch_task, "voice_fetch", 8192, nullptr, 6, nullptr,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         ESP_LOGE(TAG, "Cannot create offline recognition tasks");
         return ESP_ERR_NO_MEM;
     }
@@ -1309,17 +1392,29 @@ namespace DeviceVoice {
 
 esp_err_t start() {
     if (!DeviceStorage::speech_models_ready()) {
-        ESP_LOGI(TAG, "Offline speech models are not installed; backend microphone mode remains enabled");
+        ESP_LOGI(TAG,
+                 "Offline speech model assets are incomplete or not installed; backend microphone mode remains enabled");
+    } else {
+        const esp_err_t result = initialize_recognition();
+        if (result == ESP_OK) {
+            return ESP_OK;
+        }
+        if (!retryable_model_memory_failure.load()) {
+            return result;
+        }
+        ESP_LOGW(TAG, "Offline voice startup deferred until internal DMA memory is available");
+    }
+    {
         bool expected = false;
         if (model_waiter_created.compare_exchange_strong(expected, true) &&
-            xTaskCreate(model_wait_task, "voice_model_wait", 4096, nullptr, 4, nullptr) != pdPASS) {
+            xTaskCreateWithCaps(model_wait_task, "voice_model_wait", 4096, nullptr, 4, nullptr,
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
             model_waiter_created.store(false);
             ESP_LOGE(TAG, "Cannot create offline model insertion watcher");
             return ESP_ERR_NO_MEM;
         }
-        return ESP_ERR_NOT_FOUND;
     }
-    return initialize_recognition();
+    return ESP_ERR_NOT_FOUND;
 }
 
 bool offline_ready() {

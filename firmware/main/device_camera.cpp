@@ -34,6 +34,9 @@ namespace
     esp_http_client_handle_t http = nullptr;
     std::atomic<bool> device_present{false};
     std::atomic<bool> stream_active{false};
+    std::atomic<bool> usb_host_installed{false};
+    std::atomic<bool> usb_library_task_started{false};
+    std::atomic<bool> msc_host_installed{false};
 
     bool on_frame(const uvc_host_frame_t *frame, void *)
     {
@@ -106,8 +109,11 @@ namespace
                 ESP_LOGE(TAG, "USB mass-storage event processing failed: %s",
                          esp_err_to_name(msc_result));
             }
-            if (flags & USB_HOST_LIB_EVENT_FLAGS_NO_CLIENTS)
+            if ((flags & USB_HOST_LIB_EVENT_FLAGS_NO_CLIENTS) &&
+                !msc_host_installed.load())
+            {
                 usb_host_device_free_all();
+            }
         }
     }
 
@@ -249,8 +255,70 @@ namespace
 namespace DeviceCamera
 {
 
+    esp_err_t start_usb_host()
+    {
+        if (!usb_host_installed.load())
+        {
+            ESP_LOGI(TAG, "Starting USB host (internal DMA heap=%u, largest block=%u)",
+                     static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)),
+                     static_cast<unsigned>(
+                         heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)));
+            usb_host_config_t host_config{};
+            host_config.skip_phy_setup = false;
+            host_config.root_port_unpowered = false;
+            host_config.intr_flags = ESP_INTR_FLAG_LOWMED;
+            const esp_err_t result = usb_host_install(&host_config);
+            if (result != ESP_OK)
+            {
+                ESP_LOGE(TAG, "USB host install failed: %s (internal DMA heap=%u, largest block=%u)",
+                         esp_err_to_name(result),
+                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)),
+                         static_cast<unsigned>(
+                             heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)));
+                return result;
+            }
+            usb_host_installed.store(true);
+        }
+
+        if (!usb_library_task_started.load())
+        {
+            if (xTaskCreateWithCaps(usb_library_task, "usb_host", 4096, nullptr, 10, nullptr,
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
+                return ESP_ERR_NO_MEM;
+            usb_library_task_started.store(true);
+        }
+
+        return ESP_OK;
+    }
+
+    esp_err_t start_usb_msc()
+    {
+        if (!usb_host_installed.load() || !usb_library_task_started.load())
+            return ESP_ERR_INVALID_STATE;
+        if (!msc_host_installed.load())
+        {
+            const esp_err_t msc_result = DeviceStorage::start_usb_msc();
+            if (msc_result == ESP_OK)
+                msc_host_installed.store(true);
+            else
+                ESP_LOGE(TAG, "DeviceStorage::start_usb_msc failed: %s", esp_err_to_name(msc_result));
+            return msc_result;
+        }
+        return ESP_OK;
+    }
+
+    esp_err_t start_usb_msc_when_backend_ready()
+    {
+        // Kept for header compatibility; MSC is now started right after USB host in app_main
+        return start_usb_msc();
+    }
+
     esp_err_t start()
     {
+        esp_err_t result = start_usb_host();
+        if (result != ESP_OK)
+            return result;
+
         jpeg_copy = static_cast<uint8_t *>(heap_caps_malloc(JPEG_COPY_CAPACITY, MALLOC_CAP_SPIRAM));
         frame_queue = xQueueCreate(1, sizeof(size_t));
         stream_lock = xSemaphoreCreateMutex();
@@ -258,21 +326,6 @@ namespace DeviceCamera
         if (jpeg_copy == nullptr || frame_queue == nullptr || stream_lock == nullptr || copy_available == nullptr)
             return ESP_ERR_NO_MEM;
         xSemaphoreGive(copy_available);
-
-        usb_host_config_t host_config{};
-        host_config.skip_phy_setup = false;
-        host_config.intr_flags = ESP_INTR_FLAG_LOWMED;
-        esp_err_t result = usb_host_install(&host_config);
-        if (result != ESP_OK)
-            return result;
-
-        if (xTaskCreateWithCaps(usb_library_task, "usb_host", 4096, nullptr, 10, nullptr,
-                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
-            return ESP_ERR_NO_MEM;
-
-        const esp_err_t msc_result = DeviceStorage::start_usb_msc();
-        if (msc_result != ESP_OK)
-            ESP_LOGE(TAG, "USB flash storage driver failed to start: %s", esp_err_to_name(msc_result));
 
         uvc_host_driver_config_t driver{};
         driver.driver_task_stack_size = 4096;

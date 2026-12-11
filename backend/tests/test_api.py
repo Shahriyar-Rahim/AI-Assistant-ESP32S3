@@ -307,6 +307,94 @@ def test_authenticated_websocket_streams_pcm_vad_and_ping(tmp_path) -> None:
                     break
 
 
+def test_command_audio_keeps_preroll_before_vad_onset(tmp_path, monkeypatch) -> None:
+    from app.websocket import device as device_websocket
+
+    class FakeWakeDetector:
+        def __init__(self) -> None:
+            self.detected = False
+
+        def process(self, _pcm: bytes) -> tuple[bool, float]:
+            if self.detected:
+                return False, 0.0
+            self.detected = True
+            return True, 1.0
+
+    captured: list[bytes] = []
+
+    async def fake_greeting(*_args) -> None:
+        return None
+
+    async def capture_command(_application, websocket, _device_id: str, pcm: bytes) -> None:
+        captured.append(pcm)
+        await websocket.send_json({"type": "test.command_received"})
+
+    monkeypatch.setattr(device_websocket, "WakeWordDetector", lambda *_args, **_kwargs: FakeWakeDetector())
+    monkeypatch.setattr(device_websocket, "transcript_wake_enabled", lambda: False)
+    monkeypatch.setattr(device_websocket, "speak_wake_greeting", fake_greeting)
+    monkeypatch.setattr(device_websocket, "process_command_audio", capture_command)
+
+    settings = Settings(
+        database_url=f"sqlite:///{tmp_path / 'command-preroll.db'}",
+        device_token="device-test",
+        simulator_token="sim-test",
+        allowed_origins=(),
+        max_audio_frame_bytes=4096,
+        vad_rms_threshold=300,
+        vad_end_silence_ms=40,
+        auth_signing_secret="test-signing-secret-that-is-long-enough",
+        bootstrap_admin_username="admin",
+        bootstrap_admin_password="test-password-that-is-long",
+        wake_word_model_path="fake-wake-model",
+    )
+    preroll_frame = struct.pack("<320h", *([200] * 320))
+    speech_frame = struct.pack("<320h", *([1000] * 320))
+
+    with TestClient(create_app(settings)) as client:
+        with client.websocket_connect(
+            "/api/v1/ws/devices/test/audio",
+            headers={"Authorization": "Bearer sim-test"},
+        ) as websocket:
+            websocket.send_json({
+                "protocol_version": 1,
+                "message_id": "hello",
+                "device_id": "test",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "type": "device.hello",
+                "payload": {"origin": "SIMULATED"},
+            })
+            while websocket.receive_json()["type"] != "device.status":
+                pass
+
+            def send_frame(sequence: int, pcm: bytes) -> None:
+                websocket.send_bytes(encode_frame(AudioFrame(
+                    sequence, sequence + 1, 16_000, 320, 1, pcm,
+                )))
+
+            send_frame(0, bytes(640))
+            while True:
+                message = websocket.receive_json()
+                if (
+                    message.get("type") == "animation.state"
+                    and message.get("payload", {}).get("state") == "listening"
+                ):
+                    break
+
+            for sequence in range(1, 9):
+                send_frame(sequence, preroll_frame)
+            send_frame(9, speech_frame)
+            send_frame(10, speech_frame)
+            send_frame(11, bytes(640))
+            send_frame(12, bytes(640))
+
+            while websocket.receive_json().get("type") != "test.command_received":
+                pass
+
+    assert captured
+    assert captured[0][:7 * len(preroll_frame)] == preroll_frame * 7
+    assert captured[0][7 * len(preroll_frame):8 * len(preroll_frame)] == speech_frame
+
+
 def test_audio_gap_replays_missing_frame_and_acks_accepted_audio(tmp_path) -> None:
     settings = Settings(
         database_url=f"sqlite:///{tmp_path / 'audio-replay.db'}",

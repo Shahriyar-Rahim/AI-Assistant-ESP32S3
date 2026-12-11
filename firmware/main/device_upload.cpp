@@ -9,8 +9,10 @@
 #include "driver/uart.h"
 #include "driver/uart_vfs.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "psa/crypto.h"
 
@@ -21,6 +23,7 @@ constexpr uart_port_t UPLOAD_UART = UART_NUM_0;
 constexpr int UPLOAD_BAUD = 115200;
 constexpr size_t COMMAND_CAPACITY = 300;
 constexpr size_t TRANSFER_CHUNK_SIZE = 1024;
+constexpr size_t DOWNLOAD_CHUNK_SIZE = DeviceStorage::SD_READ_CHUNK_MAX;
 constexpr int64_t READ_TIMEOUT_US = 5'000'000;
 
 void send_line(const char* line) {
@@ -56,7 +59,11 @@ bool read_command(char* line, size_t capacity) {
                 continue;
             }
             line[length] = '\0';
-            if (std::strncmp(line, "SDUP ", 5) == 0) return true;
+            if (std::strncmp(line, "SDUP ", 5) == 0 ||
+                std::strncmp(line, "SDLS ", 5) == 0 ||
+                std::strncmp(line, "SDREAD ", 7) == 0) {
+                return true;
+            }
             length = 0;
             continue;
         }
@@ -180,11 +187,116 @@ void process_upload(char* line) {
     uart_wait_tx_done(UPLOAD_UART, pdMS_TO_TICKS(1000));
 }
 
+void process_list(char* line) {
+    char relative_path[221]{};
+    char extra = '\0';
+    if (std::sscanf(line, "SDLS %220s %c", relative_path, &extra) != 1) {
+        send_error("FORMAT");
+        return;
+    }
+
+    static DeviceStorage::SdDirectoryEntry entries[DeviceStorage::SD_DIRECTORY_ENTRY_CAPACITY];
+    size_t count = 0;
+    const esp_err_t result = DeviceStorage::list_sd_directory(
+        relative_path, entries, DeviceStorage::SD_DIRECTORY_ENTRY_CAPACITY, &count);
+    if (result != ESP_OK) {
+        send_error(result == ESP_ERR_INVALID_STATE ? "NO_CARD"
+            : result == ESP_ERR_NOT_FOUND ? "NO_DIR"
+            : result == ESP_ERR_INVALID_SIZE ? "TOO_MANY_ENTRIES"
+            : "LIST");
+        return;
+    }
+
+    char response[256]{};
+    for (size_t index = 0; index < count; ++index) {
+        const auto& entry = entries[index];
+        const int length = entry.is_directory
+            ? std::snprintf(response, sizeof(response), "DIR %s\n", entry.name)
+            : std::snprintf(response, sizeof(response), "FILE %s %llu\n",
+                            entry.name, static_cast<unsigned long long>(entry.size));
+        if (length <= 0 || static_cast<size_t>(length) >= sizeof(response)) {
+            send_error("ENTRY");
+            return;
+        }
+        send_line(response);
+    }
+    send_line("LIST_END\n");
+}
+
+uint32_t crc32(const uint8_t* data, size_t length) {
+    uint32_t crc = 0xFFFFFFFFU;
+    for (size_t index = 0; index < length; ++index) {
+        crc ^= data[index];
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc >> 1) ^ (0xEDB88320U & (0U - (crc & 1U)));
+        }
+    }
+    return ~crc;
+}
+
+void process_read(char* line) {
+    char relative_path[221]{};
+    char extra = '\0';
+    unsigned long long parsed_offset = 0;
+    unsigned int parsed_length = 0;
+    if (std::sscanf(line, "SDREAD %220s %llu %u %c",
+                    relative_path, &parsed_offset, &parsed_length, &extra) != 3 ||
+        parsed_offset > DeviceStorage::MAX_FILE_UPLOAD_SIZE ||
+        parsed_length == 0 || parsed_length > DOWNLOAD_CHUNK_SIZE) {
+        send_error("FORMAT");
+        return;
+    }
+
+    std::array<uint8_t, DOWNLOAD_CHUNK_SIZE> data{};
+    size_t bytes_read = 0;
+    const esp_err_t result = DeviceStorage::read_sd_file_chunk(
+        relative_path, static_cast<size_t>(parsed_offset), data.data(), parsed_length, &bytes_read);
+    if (result != ESP_OK) {
+        send_error(result == ESP_ERR_INVALID_STATE ? "NO_CARD"
+            : result == ESP_ERR_INVALID_ARG ? "PATH"
+            : "READ");
+        return;
+    }
+    if (bytes_read != parsed_length) {
+        send_error("SHORT_READ");
+        return;
+    }
+
+    char response[2 * DOWNLOAD_CHUNK_SIZE + 96]{};
+    const int prefix_length = std::snprintf(
+        response, sizeof(response), "DATA %llu %u %08lx ",
+        parsed_offset, parsed_length,
+        static_cast<unsigned long>(crc32(data.data(), bytes_read)));
+    if (prefix_length <= 0 || static_cast<size_t>(prefix_length) >= sizeof(response)) {
+        send_error("ENCODE");
+        return;
+    }
+    static constexpr char HEX[] = "0123456789abcdef";
+    size_t position = static_cast<size_t>(prefix_length);
+    for (size_t index = 0; index < bytes_read; ++index) {
+        response[position++] = HEX[data[index] >> 4];
+        response[position++] = HEX[data[index] & 0x0F];
+    }
+    response[position++] = '\n';
+    response[position] = '\0';
+    send_line(response);
+}
+
+void process_command(char* line) {
+    if (std::strncmp(line, "SDUP ", 5) == 0) {
+        process_upload(line);
+    } else if (std::strncmp(line, "SDLS ", 5) == 0) {
+        process_list(line);
+    } else if (std::strncmp(line, "SDREAD ", 7) == 0) {
+        process_read(line);
+    }
+}
+
 void upload_task(void*) {
     esp_err_t result = uart_driver_install(UPLOAD_UART, 2048, 2048, 0, nullptr, 0);
     if (result != ESP_OK) {
         ESP_LOGE(TAG, "Cannot install serial upload UART driver: %s", esp_err_to_name(result));
-        vTaskDelete(nullptr);
+        vTaskDeleteWithCaps(nullptr);
         return;
     }
     uart_config_t config{};
@@ -198,14 +310,14 @@ void upload_task(void*) {
     if (result == ESP_OK) result = uart_flush_input(UPLOAD_UART);
     if (result != ESP_OK) {
         ESP_LOGE(TAG, "Cannot configure serial upload UART: %s", esp_err_to_name(result));
-        vTaskDelete(nullptr);
+        vTaskDeleteWithCaps(nullptr);
         return;
     }
     uart_vfs_dev_use_driver(UPLOAD_UART);
     const psa_status_t crypto_result = psa_crypto_init();
     if (crypto_result != PSA_SUCCESS) {
         ESP_LOGE(TAG, "Cannot initialize SHA-256 support: %d", static_cast<int>(crypto_result));
-        vTaskDelete(nullptr);
+        vTaskDeleteWithCaps(nullptr);
         return;
     }
     ESP_LOGI(TAG, "UPLOAD_READY at %d baud", UPLOAD_BAUD);
@@ -213,7 +325,7 @@ void upload_task(void*) {
 
     char line[COMMAND_CAPACITY]{};
     while (true) {
-        if (read_command(line, sizeof(line))) process_upload(line);
+        if (read_command(line, sizeof(line))) process_command(line);
     }
 }
 
@@ -222,7 +334,8 @@ void upload_task(void*) {
 namespace DeviceUpload {
 
 esp_err_t start() {
-    if (xTaskCreate(upload_task, "sd_serial_upload", 4096, nullptr, 4, nullptr) != pdPASS) {
+    if (xTaskCreateWithCaps(upload_task, "sd_serial_upload", 4096, nullptr, 4, nullptr,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;

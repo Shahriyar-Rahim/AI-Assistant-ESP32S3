@@ -12,12 +12,14 @@ The backend listens on port 8000 and the dashboard on port 8080. Local persisten
 
 ## Native backend
 
-Create the virtual environment and install the base Python dependencies plus the wake-word runtime from the repository root. Native Linux deployments also need `espeak-ng` for offline speech:
+Create the virtual environment and install the base Python dependencies plus the wake-word runtime from the repository root. Install optional gesture and voice requirements into this same environment if those features are enabled. Native Linux deployments also need `espeak-ng` for offline speech:
 
 ```sh
 python -m venv .venv
 . .venv/bin/activate
 python -m pip install -r backend/requirements.txt -r backend/requirements-wakeword.txt
+# Optional: required when GESTURE_ENABLED=true or voice learning/enrollment is used
+python -m pip install -r backend/requirements-gestures.txt -r backend/requirements-voice.txt
 sudo apt-get install espeak-ng
 cd backend
 ../.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000

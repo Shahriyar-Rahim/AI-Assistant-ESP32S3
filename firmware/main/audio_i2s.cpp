@@ -40,6 +40,7 @@ esp_err_t set_amplifier_enabled(bool enabled) {
 
 void capture_task(void*) {
     int32_t raw[HardwareConfig::Audio::CAPTURE_SAMPLES] = {};
+    bool playback_suppressed = false;
     TickType_t last_overflow_log = 0;
     TickType_t last_empty_read_log = 0;
     TickType_t last_capture_wake = xTaskGetTickCount();
@@ -66,6 +67,16 @@ void capture_task(void*) {
             continue;
         }
         if (!capture_enabled.load()) continue;
+        if (playback_is_active.load() || startup_sound_active.load()) {
+            if (!playback_suppressed) {
+                if (pcm_queue != nullptr) xQueueReset(pcm_queue);
+                if (local_pcm_queue != nullptr) xQueueReset(local_pcm_queue);
+                playback_suppressed = true;
+            }
+            vTaskDelayUntil(&last_capture_wake, CAPTURE_BLOCK_PERIOD);
+            continue;
+        }
+        playback_suppressed = false;
         if (bytes_read == 0 || bytes_read % sizeof(raw[0]) != 0 ||
             bytes_read > sizeof(raw)) {
             ++empty_reads;
@@ -259,6 +270,7 @@ esp_err_t initialize() {
         HardwareConfig::Amplifier::I2S_PORT, I2S_ROLE_MASTER);
     tx_config.dma_desc_num = HardwareConfig::Audio::DMA_DESC_COUNT;
     tx_config.dma_frame_num = HardwareConfig::Audio::DMA_FRAME_NUM;
+    tx_config.auto_clear_after_cb = true;
     result = i2s_new_channel(&tx_config, &tx_channel, nullptr);
     if (result != ESP_OK) return result;
 
@@ -465,7 +477,7 @@ esp_err_t set_local_capture_enabled(bool enabled) {
 }
 
 bool playback_active() {
-    return playback_is_active.load();
+    return playback_is_active.load() || startup_sound_active.load();
 }
 
 QueueHandle_t capture_queue() {

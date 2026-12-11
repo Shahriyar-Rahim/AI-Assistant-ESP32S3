@@ -68,6 +68,10 @@ namespace
     constexpr TickType_t WS_RETRY_BACKOFF = pdMS_TO_TICKS(5000);
     constexpr size_t MIN_WS_FREE_INTERNAL_BYTES = 10 * 1024;
     constexpr size_t MIN_WS_LARGEST_BLOCK_BYTES = 6144;
+    constexpr size_t MIN_STATION_DASHBOARD_FREE_BYTES = 18 * 1024;
+    constexpr size_t MIN_STATION_DASHBOARD_LARGEST_BLOCK_BYTES = 8 * 1024;
+    constexpr size_t MIN_SETUP_AP_FREE_INTERNAL_BYTES = 8 * 1024;
+    constexpr size_t MIN_SETUP_AP_LARGEST_INTERNAL_BLOCK_BYTES = 2 * 1024;
 
     constexpr int MAX_WIFI_RETRIES = 5;
     int wifi_retry_count = 0;
@@ -129,6 +133,7 @@ namespace
     constexpr uint32_t PORTAL_SESSION_TIMEOUT_MS = 10 * 60 * 1000;
     bool station_configured = false;
     bool setup_ap_active = false;
+    httpd_handle_t local_http_server = nullptr;
     char setup_ssid[32]{};
     EventGroupHandle_t wifi_events = nullptr;
     EventGroupHandle_t websocket_events = nullptr;
@@ -148,10 +153,13 @@ namespace
     int brightness_percent = 50;
     bool backlight_initialized = false;
     uint64_t boot_identifier = 0;
+    TickType_t last_dashboard_heap_log = 0;
 
     bool copy_json_string(const cJSON *object, const char *key, char *target, size_t capacity, bool required);
     bool request_is_from_setup_ap(httpd_req_t *request);
+    bool request_is_from_local_network(httpd_req_t *request);
     esp_err_t persist_config(const DeviceConfig &value);
+    esp_err_t start_local_http_server();
 
     bool has_enough_internal_ram_for_ws()
     {
@@ -1055,20 +1063,21 @@ namespace
         return normalize_backend_origin(value, normalized, sizeof(normalized));
     }
 
-    bool request_is_from_setup_ap(httpd_req_t *request)
+    bool request_client_ipv4(httpd_req_t *request, uint32_t *client_address)
     {
+        if (client_address == nullptr)
+            return false;
         sockaddr_storage peer{};
         socklen_t peer_length = sizeof(peer);
         if (getpeername(httpd_req_to_sockfd(request), reinterpret_cast<sockaddr *>(&peer), &peer_length) != 0)
         {
-            ESP_LOGW(TAG, "Cannot identify setup portal client socket: errno=%d", errno);
+            ESP_LOGW(TAG, "Cannot identify local dashboard client socket: errno=%d", errno);
             return false;
         }
-        uint32_t client_address = 0;
         if (peer.ss_family == AF_INET)
         {
             const auto *ipv4 = reinterpret_cast<const sockaddr_in *>(&peer);
-            client_address = ntohl(ipv4->sin_addr.s_addr);
+            *client_address = ntohl(ipv4->sin_addr.s_addr);
         }
         else if (peer.ss_family == AF_INET6)
         {
@@ -1089,19 +1098,26 @@ namespace
             };
             if (std::memcmp(ipv6->sin6_addr.s6_addr, IPV4_MAPPED_PREFIX, sizeof(IPV4_MAPPED_PREFIX)) != 0)
             {
-                ESP_LOGW(TAG, "Setup portal denied non-IPv4 client (address family %d)", peer.ss_family);
+                ESP_LOGW(TAG, "Local dashboard denied non-IPv4 client (address family %d)", peer.ss_family);
                 return false;
             }
             uint32_t mapped_address = 0;
             std::memcpy(&mapped_address, ipv6->sin6_addr.s6_addr + sizeof(IPV4_MAPPED_PREFIX), sizeof(mapped_address));
-            client_address = ntohl(mapped_address);
+            *client_address = ntohl(mapped_address);
         }
         else
         {
-            ESP_LOGW(TAG, "Setup portal denied client with unsupported address family %d", peer.ss_family);
+            ESP_LOGW(TAG, "Local dashboard denied unsupported address family %d", peer.ss_family);
             return false;
         }
+        return true;
+    }
 
+    bool request_is_from_setup_ap(httpd_req_t *request)
+    {
+        uint32_t client_address = 0;
+        if (!request_client_ipv4(request, &client_address))
+            return false;
         const bool from_setup_ap = (client_address & 0xFFFFFF00U) == 0xC0A80400U;
         if (!from_setup_ap)
         {
@@ -1113,6 +1129,24 @@ namespace
                 static_cast<unsigned>(client_address & 0xFF));
         }
         return from_setup_ap;
+    }
+
+    bool request_is_from_local_network(httpd_req_t *request)
+    {
+        uint32_t client_address = 0;
+        if (!request_client_ipv4(request, &client_address))
+            return false;
+        if ((client_address & 0xFFFFFF00U) == 0xC0A80400U)
+            return true;
+        if (wifi_events == nullptr || (xEventGroupGetBits(wifi_events) & CONNECTED_BIT) == 0)
+            return false;
+        esp_netif_t *station_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        esp_netif_ip_info_t station_ip{};
+        if (station_netif == nullptr || esp_netif_get_ip_info(station_netif, &station_ip) != ESP_OK)
+            return false;
+        const uint32_t address = ntohl(station_ip.ip.addr);
+        const uint32_t netmask = ntohl(station_ip.netmask.addr);
+        return netmask != 0 && (client_address & netmask) == (address & netmask);
     }
 
     esp_err_t persist_config(const DeviceConfig &value)
@@ -1414,6 +1448,378 @@ o.textContent=await r.text();}
         return ESP_OK;
     }
 
+    bool read_storage_path_query(httpd_req_t *request, char *path, size_t capacity)
+    {
+        if (path == nullptr || capacity == 0)
+            return false;
+        path[0] = '\0';
+        char query[256]{};
+        const esp_err_t query_result = httpd_req_get_url_query_str(request, query, sizeof(query));
+        if (query_result == ESP_ERR_NOT_FOUND)
+            return true;
+        if (query_result != ESP_OK)
+            return false;
+        char encoded[192]{};
+        const esp_err_t path_result = httpd_query_key_value(query, "path", encoded, sizeof(encoded));
+        if (path_result == ESP_ERR_NOT_FOUND)
+            return true;
+        if (path_result != ESP_OK)
+            return false;
+
+        size_t output = 0;
+        for (size_t index = 0; encoded[index] != '\0'; ++index)
+        {
+            unsigned char value = static_cast<unsigned char>(encoded[index]);
+            if (value == '+')
+            {
+                value = ' ';
+            }
+            else if (value == '%')
+            {
+                auto hex_value = [](char digit) -> int
+                {
+                    if (digit >= '0' && digit <= '9')
+                        return digit - '0';
+                    if (digit >= 'a' && digit <= 'f')
+                        return digit - 'a' + 10;
+                    if (digit >= 'A' && digit <= 'F')
+                        return digit - 'A' + 10;
+                    return -1;
+                };
+                const int high = hex_value(encoded[index + 1]);
+                const int low = encoded[index + 1] == '\0' ? -1 : hex_value(encoded[index + 2]);
+                if (high < 0 || low < 0)
+                    return false;
+                value = static_cast<unsigned char>((high << 4) | low);
+                index += 2;
+            }
+            if (value == '\0' || output + 1 >= capacity)
+                return false;
+            path[output++] = static_cast<char>(value);
+        }
+        path[output] = '\0';
+        return true;
+    }
+
+    bool read_storage_source_query(httpd_req_t *request, char *source, size_t capacity)
+    {
+        if (source == nullptr || capacity < sizeof("local"))
+            return false;
+        std::snprintf(source, capacity, "sd");
+        char query[256]{};
+        const esp_err_t query_result = httpd_req_get_url_query_str(request, query, sizeof(query));
+        if (query_result == ESP_ERR_NOT_FOUND)
+            return true;
+        if (query_result != ESP_OK)
+            return false;
+        char value[8]{};
+        const esp_err_t source_result = httpd_query_key_value(query, "source", value, sizeof(value));
+        if (source_result == ESP_ERR_NOT_FOUND)
+            return true;
+        if (source_result != ESP_OK ||
+            (std::strcmp(value, "sd") != 0 && std::strcmp(value, "usb") != 0 &&
+             std::strcmp(value, "local") != 0))
+        {
+            return false;
+        }
+        std::snprintf(source, capacity, "%s", value);
+        return true;
+    }
+
+    esp_err_t storage_dashboard_page_fn(httpd_req_t *request)
+    {
+        if (!request_is_from_local_network(request))
+        {
+            httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, "Storage dashboard is limited to the device's local network");
+            return ESP_FAIL;
+        }
+        static constexpr char page[] = R"HTML(<!doctype html><meta name=viewport content='width=device-width'>
+<title>Buddy storage</title><style>
+body{font:16px system-ui;max-width:760px;margin:2rem auto;padding:0 1rem;background:#101827;color:#eef}
+section{border:1px solid #536078;padding:1rem;margin:1rem 0;border-radius:.7rem}
+button,a,select{padding:.5rem;margin:.25rem;background:#46d3b1;color:#101827;border:0;border-radius:.3rem}
+li{margin:.5rem 0}pre{white-space:pre-wrap}
+</style><h1>Buddy storage</h1><p id=address>Device IP: loading...</p>
+<section><h2>Device status</h2><pre id=status>Loading...</pre></section>
+<section><h2>Files (read-only)</h2><label>Storage:
+<select id=source><option value=sd>MicroSD</option><option value=usb>USB drive</option></select></label>
+<p id=path>/</p><button id=up>Up one level</button><button id=refresh>Refresh</button>
+<ul id=files></ul><pre id=error></pre></section>
+<section><h2>Onboard usage log</h2><a href='/storage/file?source=local&amp;path=usage.csv' download='usage.csv'>Download usage.csv</a></section>
+<script>
+let current='';
+const status=document.getElementById('status'),address=document.getElementById('address'),
+source=document.getElementById('source'),files=document.getElementById('files'),error=document.getElementById('error');
+async function loadStatus(){try{const r=await fetch('/storage/status');if(!r.ok)throw Error(await r.text());const data=await r.json();
+address.textContent=data.station_ip?'Device IP: '+data.station_ip:data.setup_ap_active?'Setup AP: 192.168.4.1':'Device IP unavailable';
+status.textContent=JSON.stringify(data,null,2)}catch(e){status.textContent=String(e)}}
+async function loadFiles(path=current){current=path;document.getElementById('path').textContent='/'+path;files.replaceChildren();error.textContent='';
+try{const r=await fetch('/storage/list?source='+source.value+'&path='+encodeURIComponent(path));if(!r.ok)throw Error(await r.text());const data=await r.json();
+for(const item of data.entries){const li=document.createElement('li');
+if(item.directory){const b=document.createElement('button');b.textContent='Folder: '+item.name;b.onclick=()=>loadFiles(path?path+'/'+item.name:item.name);li.append(b)}
+else{const a=document.createElement('a');a.textContent=item.name+' ('+item.size+' bytes)';a.href='/storage/file?source='+source.value+'&path='+encodeURIComponent(path?path+'/'+item.name:item.name);a.download=item.name;li.append(a)}
+files.append(li)}if(data.entries.length===0)error.textContent='This folder is empty.'}
+catch(e){error.textContent=String(e)}}
+document.getElementById('up').onclick=()=>loadFiles(current.includes('/')?current.slice(0,current.lastIndexOf('/')):'');
+document.getElementById('refresh').onclick=()=>{loadStatus();loadFiles()};
+source.onchange=()=>loadFiles('');
+loadStatus();loadFiles();
+</script>)HTML";
+        httpd_resp_set_type(request, "text/html; charset=utf-8");
+        return httpd_resp_send(request, page, HTTPD_RESP_USE_STRLEN);
+    }
+
+    esp_err_t storage_dashboard_status_fn(httpd_req_t *request)
+    {
+        if (!request_is_from_local_network(request))
+        {
+            httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, "Storage dashboard is limited to the device's local network");
+            return ESP_FAIL;
+        }
+        cJSON *status = cJSON_CreateObject();
+        if (status == nullptr)
+        {
+            httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Cannot create storage status");
+            return ESP_ERR_NO_MEM;
+        }
+        cJSON_AddBoolToObject(status, "usb_connected", DeviceStorage::usb_msc_available());
+        cJSON_AddBoolToObject(status, "sd_connected", DeviceStorage::sd_card_available());
+        cJSON_AddBoolToObject(status, "local_storage_available", DeviceStorage::available());
+        cJSON_AddBoolToObject(status, "offline_models_ready", DeviceStorage::speech_models_ready());
+        cJSON_AddBoolToObject(status, "offline_voice_ready", DeviceVoice::offline_ready());
+        cJSON_AddBoolToObject(status, "wifi_connected",
+                              wifi_events != nullptr &&
+                                  (xEventGroupGetBits(wifi_events) & CONNECTED_BIT) != 0);
+        cJSON_AddBoolToObject(status, "setup_ap_active", setup_ap_active);
+        cJSON_AddBoolToObject(status, "backend_connected",
+                              websocket != nullptr && esp_websocket_client_is_connected(websocket));
+        char station_ip[IP4ADDR_STRLEN_MAX]{};
+        if (DeviceNetwork::get_station_ip(station_ip, sizeof(station_ip)))
+            cJSON_AddStringToObject(status, "station_ip", station_ip);
+        char *body = cJSON_PrintUnformatted(status);
+        cJSON_Delete(status);
+        if (body == nullptr)
+        {
+            httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Cannot encode storage status");
+            return ESP_ERR_NO_MEM;
+        }
+        httpd_resp_set_type(request, "application/json");
+        const esp_err_t result = httpd_resp_sendstr(request, body);
+        cJSON_free(body);
+        return result;
+    }
+
+    esp_err_t storage_dashboard_list_fn(httpd_req_t *request)
+    {
+        if (!request_is_from_local_network(request))
+        {
+            httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, "Storage dashboard is limited to the device's local network");
+            return ESP_FAIL;
+        }
+        char path[128]{};
+        char source[8]{};
+        if (!read_storage_path_query(request, path, sizeof(path)) ||
+            !read_storage_source_query(request, source, sizeof(source)) ||
+            std::strcmp(source, "local") == 0)
+        {
+            httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Invalid storage source or path");
+            return ESP_ERR_INVALID_ARG;
+        }
+        DeviceStorage::SdDirectoryEntry entries[DeviceStorage::SD_DIRECTORY_ENTRY_CAPACITY]{};
+        size_t count = 0;
+        const esp_err_t result = std::strcmp(source, "sd") == 0
+                                     ? DeviceStorage::list_sd_directory(
+                                           path, entries, DeviceStorage::SD_DIRECTORY_ENTRY_CAPACITY, &count)
+                                     : DeviceStorage::list_usb_directory(
+                                           path, entries, DeviceStorage::SD_DIRECTORY_ENTRY_CAPACITY, &count);
+        if (result != ESP_OK)
+        {
+            const httpd_err_code_t status = result == ESP_ERR_NOT_FOUND ? HTTPD_404_NOT_FOUND :
+                                            result == ESP_ERR_INVALID_SIZE ? HTTPD_413_CONTENT_TOO_LARGE :
+                                            HTTPD_500_INTERNAL_SERVER_ERROR;
+            httpd_resp_send_err(request, status, esp_err_to_name(result));
+            return result;
+        }
+
+        cJSON *response = cJSON_CreateObject();
+        cJSON *items = cJSON_CreateArray();
+        if (response == nullptr || items == nullptr)
+        {
+            cJSON_Delete(response);
+            cJSON_Delete(items);
+            httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Cannot create directory response");
+            return ESP_ERR_NO_MEM;
+        }
+        cJSON_AddStringToObject(response, "path", path);
+        for (size_t index = 0; index < count; ++index)
+        {
+            cJSON *item = cJSON_CreateObject();
+            if (item == nullptr)
+            {
+                cJSON_Delete(response);
+                cJSON_Delete(items);
+                httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Cannot create directory entry");
+                return ESP_ERR_NO_MEM;
+            }
+            cJSON_AddStringToObject(item, "name", entries[index].name);
+            cJSON_AddNumberToObject(item, "size", static_cast<double>(entries[index].size));
+            cJSON_AddBoolToObject(item, "directory", entries[index].is_directory);
+            cJSON_AddItemToArray(items, item);
+        }
+        cJSON_AddItemToObject(response, "entries", items);
+        char *body = cJSON_PrintUnformatted(response);
+        cJSON_Delete(response);
+        if (body == nullptr)
+        {
+            httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Cannot encode directory response");
+            return ESP_ERR_NO_MEM;
+        }
+        httpd_resp_set_type(request, "application/json");
+        const esp_err_t send_result = httpd_resp_sendstr(request, body);
+        cJSON_free(body);
+        return send_result;
+    }
+
+    esp_err_t storage_dashboard_file_fn(httpd_req_t *request)
+    {
+        if (!request_is_from_local_network(request))
+        {
+            httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, "Storage dashboard is limited to the device's local network");
+            return ESP_FAIL;
+        }
+        char path[128]{};
+        char source[8]{};
+        if (!read_storage_path_query(request, path, sizeof(path)) || path[0] == '\0' ||
+            !read_storage_source_query(request, source, sizeof(source)))
+        {
+            httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "A valid storage source and file path are required");
+            return ESP_ERR_INVALID_ARG;
+        }
+        if (std::strcmp(source, "local") == 0 && std::strcmp(path, "usage.csv") != 0)
+        {
+            httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Only the local usage log is available here");
+            return ESP_ERR_INVALID_ARG;
+        }
+        size_t file_size = 0;
+        const bool local_usage_log =
+            std::strcmp(source, "local") == 0 && std::strcmp(path, "usage.csv") == 0;
+        const esp_err_t size_result = local_usage_log
+                                          ? DeviceStorage::get_local_usage_log_size(&file_size)
+                                          : std::strcmp(source, "sd") == 0
+                                                ? DeviceStorage::get_sd_file_size(path, &file_size)
+                                                : std::strcmp(source, "usb") == 0
+                                                      ? DeviceStorage::get_usb_file_size(path, &file_size)
+                                                      : ESP_ERR_INVALID_ARG;
+        if (size_result != ESP_OK)
+        {
+            const httpd_err_code_t status = size_result == ESP_ERR_NOT_FOUND ? HTTPD_404_NOT_FOUND :
+                                            HTTPD_500_INTERNAL_SERVER_ERROR;
+            httpd_resp_send_err(request, status, esp_err_to_name(size_result));
+            return size_result;
+        }
+        httpd_resp_set_type(request, "application/octet-stream");
+        const char *filename = std::strrchr(path, '/');
+        filename = filename == nullptr ? path : filename + 1;
+        char content_disposition[192]{};
+        const int header_length = std::snprintf(
+            content_disposition, sizeof(content_disposition),
+            "attachment; filename=\"%.128s\"", filename);
+        if (header_length < 0 || static_cast<size_t>(header_length) >= sizeof(content_disposition))
+        {
+            httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Invalid download filename");
+            return ESP_ERR_INVALID_SIZE;
+        }
+        httpd_resp_set_hdr(request, "Content-Disposition", content_disposition);
+        std::array<uint8_t, DeviceStorage::SD_READ_CHUNK_MAX> buffer{};
+        size_t offset = 0;
+        while (offset < file_size)
+        {
+            size_t bytes_read = 0;
+            const size_t requested = std::min(buffer.size(), file_size - offset);
+            const esp_err_t read_result = local_usage_log
+                                              ? DeviceStorage::read_local_usage_log_chunk(
+                                                    offset, buffer.data(), requested, &bytes_read)
+                                              : std::strcmp(source, "sd") == 0
+                                                    ? DeviceStorage::read_sd_file_chunk(
+                                                          path, offset, buffer.data(), requested, &bytes_read)
+                                                    : DeviceStorage::read_usb_file_chunk(
+                                                          path, offset, buffer.data(), requested, &bytes_read);
+            if (read_result != ESP_OK || bytes_read == 0)
+            {
+                ESP_LOGW(TAG, "Storage dashboard download from %s failed at %u: %s",
+                         source, static_cast<unsigned>(offset),
+                         esp_err_to_name(read_result == ESP_OK ? ESP_FAIL : read_result));
+                return read_result == ESP_OK ? ESP_FAIL : read_result;
+            }
+            const esp_err_t send_result = httpd_resp_send_chunk(
+                request, reinterpret_cast<const char *>(buffer.data()), bytes_read);
+            if (send_result != ESP_OK)
+                return send_result;
+            offset += bytes_read;
+        }
+        return httpd_resp_send_chunk(request, nullptr, 0);
+    }
+
+    esp_err_t start_local_http_server()
+    {
+        if (local_http_server != nullptr)
+            return ESP_OK;
+        httpd_config_t server_config = HTTPD_DEFAULT_CONFIG();
+        server_config.max_uri_handlers = 12;
+        httpd_handle_t server = nullptr;
+        ESP_RETURN_ON_ERROR(httpd_start(&server, &server_config), TAG, "Cannot start local dashboard server");
+
+        httpd_uri_t root = {.uri = "/", .method = HTTP_GET, .handler = portal_root_fn, .user_ctx = nullptr};
+        httpd_uri_t status = {.uri = "/status", .method = HTTP_GET, .handler = portal_status_fn, .user_ctx = nullptr};
+        httpd_uri_t configure = {.uri = "/configure", .method = HTTP_POST, .handler = portal_configure_fn, .user_ctx = nullptr};
+        httpd_uri_t storage_page = {.uri = "/storage", .method = HTTP_GET, .handler = storage_dashboard_page_fn, .user_ctx = nullptr};
+        httpd_uri_t storage_status = {.uri = "/storage/status", .method = HTTP_GET, .handler = storage_dashboard_status_fn, .user_ctx = nullptr};
+        httpd_uri_t storage_list = {.uri = "/storage/list", .method = HTTP_GET, .handler = storage_dashboard_list_fn, .user_ctx = nullptr};
+        httpd_uri_t storage_file = {.uri = "/storage/file", .method = HTTP_GET, .handler = storage_dashboard_file_fn, .user_ctx = nullptr};
+
+        httpd_uri_t *required_uris[] = {
+            &root, &status, &configure, &storage_page, &storage_status, &storage_list, &storage_file,
+        };
+        for (httpd_uri_t *uri : required_uris)
+        {
+            const esp_err_t result = httpd_register_uri_handler(server, uri);
+            if (result != ESP_OK)
+            {
+                httpd_stop(server);
+                return result;
+            }
+        }
+
+        httpd_uri_t ios_probe = {.uri = "/hotspot-detect.html", .method = HTTP_GET, .handler = captive_redirect_handler, .user_ctx = nullptr};
+        httpd_uri_t android_probe1 = {.uri = "/generate_204", .method = HTTP_GET, .handler = captive_redirect_handler, .user_ctx = nullptr};
+        httpd_uri_t android_probe2 = {.uri = "/gen_204", .method = HTTP_GET, .handler = captive_redirect_handler, .user_ctx = nullptr};
+        httpd_uri_t win_probe = {.uri = "/connecttest.txt", .method = HTTP_GET, .handler = captive_redirect_handler, .user_ctx = nullptr};
+        httpd_uri_t ncsi_probe = {.uri = "/ncsi.txt", .method = HTTP_GET, .handler = captive_redirect_handler, .user_ctx = nullptr};
+        httpd_uri_t *optional_uris[] = {
+            &ios_probe, &android_probe1, &android_probe2, &win_probe, &ncsi_probe,
+        };
+        for (httpd_uri_t *uri : optional_uris)
+        {
+            const esp_err_t result = httpd_register_uri_handler(server, uri);
+            if (result != ESP_OK)
+            {
+                ESP_LOGW(TAG, "Cannot register optional captive portal route %s: %s",
+                         uri->uri, esp_err_to_name(result));
+            }
+        }
+        local_http_server = server;
+        char station_ip[IP4ADDR_STRLEN_MAX]{};
+        if (DeviceNetwork::get_station_ip(station_ip, sizeof(station_ip)))
+        {
+            ESP_LOGI(TAG, "Local storage dashboard available at http://%s/storage", station_ip);
+        }
+        else
+        {
+            ESP_LOGI(TAG, "Local storage dashboard available at http://192.168.4.1/storage when setup AP is active");
+        }
+        return ESP_OK;
+    }
+
     esp_err_t start_provisioning_portal()
     {
         if (setup_ap_active)
@@ -1434,35 +1840,43 @@ o.textContent=await r.text();}
         ap_config.ap.beacon_interval = 100;
         ap_config.ap.authmode = WIFI_AUTH_WPA2_PSK;
         ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &ap_config), TAG, "Cannot configure setup access point");
-
-        httpd_config_t server_config = HTTPD_DEFAULT_CONFIG();
-        server_config.max_uri_handlers = 12;
-        httpd_handle_t server = nullptr;
-        ESP_RETURN_ON_ERROR(httpd_start(&server, &server_config), TAG, "Cannot start setup portal");
-
-        httpd_uri_t root = {.uri = "/", .method = HTTP_GET, .handler = portal_root_fn, .user_ctx = nullptr};
-        httpd_uri_t status = {.uri = "/status", .method = HTTP_GET, .handler = portal_status_fn, .user_ctx = nullptr};
-        httpd_uri_t configure = {.uri = "/configure", .method = HTTP_POST, .handler = portal_configure_fn, .user_ctx = nullptr};
-
-        httpd_uri_t ios_probe = {.uri = "/hotspot-detect.html", .method = HTTP_GET, .handler = captive_redirect_handler, .user_ctx = nullptr};
-        httpd_uri_t android_probe1 = {.uri = "/generate_204", .method = HTTP_GET, .handler = captive_redirect_handler, .user_ctx = nullptr};
-        httpd_uri_t android_probe2 = {.uri = "/gen_204", .method = HTTP_GET, .handler = captive_redirect_handler, .user_ctx = nullptr};
-        httpd_uri_t win_probe = {.uri = "/connecttest.txt", .method = HTTP_GET, .handler = captive_redirect_handler, .user_ctx = nullptr};
-        httpd_uri_t ncsi_probe = {.uri = "/ncsi.txt", .method = HTTP_GET, .handler = captive_redirect_handler, .user_ctx = nullptr};
-
-        ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &root), TAG, "Cannot register portal page");
-        ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &status), TAG, "Cannot register portal status");
-        ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server, &configure), TAG, "Cannot register portal configuration");
-
-        httpd_register_uri_handler(server, &ios_probe);
-        httpd_register_uri_handler(server, &android_probe1);
-        httpd_register_uri_handler(server, &android_probe2);
-        httpd_register_uri_handler(server, &win_probe);
-        httpd_register_uri_handler(server, &ncsi_probe);
+        ESP_RETURN_ON_ERROR(start_local_http_server(), TAG, "Cannot start local dashboard server");
 
         setup_ap_active = true;
         start_dns_server();
+        ESP_LOGI(TAG, "Storage dashboard available at http://192.168.4.1/storage");
         return ESP_OK;
+    }
+
+    bool enable_setup_ap_fallback()
+    {
+        const size_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+        const size_t largest_block = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+        if (free_internal < MIN_SETUP_AP_FREE_INTERNAL_BYTES ||
+            largest_block < MIN_SETUP_AP_LARGEST_INTERNAL_BLOCK_BYTES)
+        {
+            ESP_LOGE(TAG,
+                     "Skipping setup AP to avoid Wi-Fi allocation failure: internal heap free=%u, largest block=%u bytes",
+                     static_cast<unsigned>(free_internal),
+                     static_cast<unsigned>(largest_block));
+            return false;
+        }
+
+        const esp_err_t mode_result = esp_wifi_set_mode(WIFI_MODE_APSTA);
+        if (mode_result != ESP_OK)
+        {
+            ESP_LOGE(TAG, "Cannot enable setup AP mode: %s", esp_err_to_name(mode_result));
+            return false;
+        }
+        const esp_err_t portal_result = start_provisioning_portal();
+        if (portal_result != ESP_OK)
+        {
+            ESP_LOGE(TAG, "Cannot start setup AP dashboard: %s", esp_err_to_name(portal_result));
+            return false;
+        }
+        ESP_LOGI(TAG, "Setup access point started; SSID: %s; dashboard: http://192.168.4.1/",
+                 setup_ssid);
+        return true;
     }
 
     void wifi_event_handler(void *, esp_event_base_t event_base, int32_t event_id, void *event_data)
@@ -1928,36 +2342,7 @@ o.textContent=await r.text();}
                 }
                 else if (std::strcmp(type->valuestring, "memory.sync") == 0)
                 {
-                    if (!cJSON_IsObject(payload))
-                    {
-                        ESP_LOGE(TAG, "Ignoring malformed backend memory snapshot");
-                    }
-                    else
-                    {
-                        char *snapshot = cJSON_PrintUnformatted(payload);
-                        if (snapshot == nullptr)
-                        {
-                            ESP_LOGE(TAG, "Cannot serialize backend memory snapshot");
-                        }
-                        else
-                        {
-                            const size_t snapshot_size = std::strlen(snapshot);
-                            const esp_err_t result = snapshot_size <= MAX_MEMORY_SNAPSHOT_SIZE
-                                                         ? DeviceStorage::save_backend_snapshot(snapshot, snapshot_size)
-                                                         : ESP_ERR_INVALID_SIZE;
-                            if (result != ESP_OK)
-                            {
-                                ESP_LOGE(TAG, "Cannot save backend memory snapshot: %s",
-                                         esp_err_to_name(result));
-                            }
-                            else
-                            {
-                                ESP_LOGI(TAG, "Backend memory snapshot saved (%u bytes)",
-                                         static_cast<unsigned>(snapshot_size));
-                            }
-                            cJSON_free(snapshot);
-                        }
-                    }
+                    ESP_LOGW(TAG, "Ignoring plaintext memory.sync; encrypted device sync is not provisioned");
                 }
                 else if (std::strcmp(type->valuestring, "device.setup") == 0)
                 {
@@ -2117,6 +2502,11 @@ o.textContent=await r.text();}
             }
             if (xQueueReceive(queue, &buffers.block, pdMS_TO_TICKS(250)) != pdTRUE)
                 continue;
+            if (AudioI2S::playback_active())
+            {
+                AudioI2S::clear_capture_queue();
+                continue;
+            }
             if (!microphone_stream_enabled.load() || !DeviceVoice::should_forward_audio() || websocket == nullptr ||
                 (xEventGroupGetBits(websocket_events) & WEBSOCKET_READY_BIT) == 0)
                 continue;
@@ -2144,6 +2534,11 @@ o.textContent=await r.text();}
                     buffers.next_block.samples,
                     buffers.next_block.sample_count * sizeof(int16_t));
                 sample_count += buffers.next_block.sample_count;
+            }
+            if (AudioI2S::playback_active())
+            {
+                AudioI2S::clear_capture_queue();
+                continue;
             }
             const size_t pcm_bytes = sample_count * sizeof(int16_t);
             if (AUDIO_HEADER_SIZE + pcm_bytes > buffers.packet.size())
@@ -2202,7 +2597,7 @@ o.textContent=await r.text();}
         if (xTaskCreateWithCaps(audio_uplink_task, "audio_uplink", AUDIO_UPLINK_STACK_BYTES,
                                 buffers, configMAX_PRIORITIES - 4,
                                 &audio_uplink_task_handle,
-                                MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) != pdPASS)
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
         {
             audio_uplink_task_handle = nullptr;
             buffers->~AudioUplinkBuffers();
@@ -2218,7 +2613,8 @@ o.textContent=await r.text();}
         if (station_configured)
             esp_netif_create_default_wifi_sta();
         wifi_init_config_t init_config = WIFI_INIT_CONFIG_DEFAULT();
-        init_config.static_rx_buf_num = 8;
+        init_config.static_rx_buf_num = 4;
+        init_config.static_tx_buf_num = 8;
         const esp_err_t wifi_init_result = esp_wifi_init(&init_config);
         if (wifi_init_result != ESP_OK)
         {
@@ -2312,10 +2708,7 @@ o.textContent=await r.text();}
         if ((initial_bits & CONNECTED_BIT) == 0)
         {
             ESP_LOGW(TAG, "Station has not received an IP within 10 seconds; enabling setup access point");
-            ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
-            ESP_ERROR_CHECK(start_provisioning_portal());
-            ESP_LOGI(TAG, "Setup access point started after station timeout; SSID: %s; dashboard: http://192.168.4.1/",
-                     setup_ssid);
+            enable_setup_ap_fallback();
         }
         {
             esp_sntp_config_t sntp_config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
@@ -2357,15 +2750,46 @@ o.textContent=await r.text();}
                 xEventGroupClearBits(wifi_events, START_AP_BIT);
                 if (!setup_ap_active)
                 {
-                    esp_wifi_set_mode(WIFI_MODE_APSTA);
-                    start_provisioning_portal();
-                    char ssid_line[40];
-                    std::snprintf(ssid_line, sizeof(ssid_line), "Wi-Fi: %s", setup_ssid);
-                    char password_line[40];
-                    std::snprintf(password_line, sizeof(password_line), "Pass: %s", SETUP_AP_PASSWORD);
-                    const char *setup_items[] = {ssid_line, password_line, "Open 192.168.4.1"};
-                    DeviceDisplay::set_dashboard("notifications", "SETUP MODE", "Wi-Fi lost. Join AP",
-                                                 setup_items, 3, 0, 0, 0, 0, 0, nullptr);
+                    if (enable_setup_ap_fallback())
+                    {
+                        char ssid_line[40];
+                        std::snprintf(ssid_line, sizeof(ssid_line), "Wi-Fi: %s", setup_ssid);
+                        char password_line[40];
+                        std::snprintf(password_line, sizeof(password_line), "Pass: %s", SETUP_AP_PASSWORD);
+                        const char *setup_items[] = {ssid_line, password_line, "Open 192.168.4.1"};
+                        DeviceDisplay::set_dashboard("notifications", "SETUP MODE", "Wi-Fi lost. Join AP",
+                                                     setup_items, 3, 0, 0, 0, 0, 0, nullptr);
+                    }
+                }
+            }
+
+            if ((bits & CONNECTED_BIT) != 0 && local_http_server == nullptr)
+            {
+                const size_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+                const size_t largest_block = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+                if (free_internal >= MIN_STATION_DASHBOARD_FREE_BYTES &&
+                    largest_block >= MIN_STATION_DASHBOARD_LARGEST_BLOCK_BYTES)
+                {
+                    const esp_err_t dashboard_result = start_local_http_server();
+                    if (dashboard_result != ESP_OK)
+                    {
+                        ESP_LOGE(TAG, "Local storage dashboard failed to start: %s",
+                                 esp_err_to_name(dashboard_result));
+                    }
+                }
+                else
+                {
+                    const TickType_t now = xTaskGetTickCount();
+                    if (last_dashboard_heap_log == 0 ||
+                        now - last_dashboard_heap_log >= pdMS_TO_TICKS(30000))
+                    {
+                        ESP_LOGW(TAG,
+                                 "Deferring station storage dashboard to preserve Wi-Fi/backend heap "
+                                 "(free=%u, largest=%u)",
+                                 static_cast<unsigned>(free_internal),
+                                 static_cast<unsigned>(largest_block));
+                        last_dashboard_heap_log = now;
+                    }
                 }
             }
 
@@ -2678,6 +3102,32 @@ namespace DeviceNetwork
         const EventBits_t bits = xEventGroupWaitBits(
             wifi_events, CONNECTED_BIT, pdFALSE, pdTRUE, pdMS_TO_TICKS(timeout_ms));
         return (bits & CONNECTED_BIT) != 0 ? ESP_OK : ESP_ERR_TIMEOUT;
+    }
+
+    esp_err_t wait_until_backend_ready(uint32_t timeout_ms)
+    {
+        if (!station_configured || wifi_events == nullptr)
+        {
+            return ESP_ERR_INVALID_STATE;
+        }
+
+        const TickType_t start = xTaskGetTickCount();
+        const TickType_t timeout = pdMS_TO_TICKS(timeout_ms);
+        while (websocket_events == nullptr &&
+               static_cast<TickType_t>(xTaskGetTickCount() - start) < timeout)
+        {
+            vTaskDelay(1);
+        }
+        if (websocket_events == nullptr)
+        {
+            return ESP_ERR_TIMEOUT;
+        }
+
+        const TickType_t elapsed = static_cast<TickType_t>(xTaskGetTickCount() - start);
+        const TickType_t remaining = elapsed < timeout ? timeout - elapsed : 0;
+        const EventBits_t bits = xEventGroupWaitBits(
+            websocket_events, WEBSOCKET_READY_BIT, pdFALSE, pdTRUE, remaining);
+        return (bits & WEBSOCKET_READY_BIT) != 0 ? ESP_OK : ESP_ERR_TIMEOUT;
     }
 
 }

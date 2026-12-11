@@ -71,6 +71,7 @@ _REPLAY_GUARDS: dict[str, ReplayGuard] = {}
 MAX_COMMAND_BYTES = 16_000 * 2 * 20
 TTS_CHUNK_BYTES = 320 * 2
 TTS_LEAD_SECONDS = 0.75
+TTS_PLAYBACK_DRAIN_SECONDS = 0.45
 TTS_SAMPLE_RATE = 16_000
 
 
@@ -622,6 +623,16 @@ def _tts_instructions_for_gender(settings, gender: str | None) -> str:
 
 
 async def _speak(application, websocket, device_id: str, text: str) -> None:
+    speech_locks = getattr(application.state, "speech_locks", None)
+    if speech_locks is None:
+        speech_locks = {}
+        application.state.speech_locks = speech_locks
+    lock = speech_locks.setdefault(device_id, asyncio.Lock())
+    async with lock:
+        await _speak_locked(application, websocket, device_id, text)
+
+
+async def _speak_locked(application, websocket, device_id: str, text: str) -> None:
     text = clean_for_speech(text, 1000)
     if not text:
         return
@@ -692,6 +703,9 @@ async def _speak(application, websocket, device_id: str, text: str) -> None:
         "samples": len(pcm) // 2,
     })
     stream_started = time.monotonic()
+    playback_end_at = (
+        stream_started + len(pcm) / (TTS_SAMPLE_RATE * 2) + TTS_PLAYBACK_DRAIN_SECONDS
+    )
     sent_seconds = 0.0
     for sequence, offset in enumerate(range(0, len(pcm), TTS_CHUNK_BYTES)):
         chunk = pcm[offset:offset + TTS_CHUNK_BYTES]
@@ -711,6 +725,9 @@ async def _speak(application, websocket, device_id: str, text: str) -> None:
         "playback_id": playback_id,
         "chunks": (len(pcm) + TTS_CHUNK_BYTES - 1) // TTS_CHUNK_BYTES,
     })
+    drain_seconds = playback_end_at - time.monotonic()
+    if drain_seconds > 0:
+        await asyncio.sleep(drain_seconds)
     _audit(application, device_id, "tts.playback", "success", {
         "playback_id": playback_id,
         "duration_ms": round(len(pcm) / 32),

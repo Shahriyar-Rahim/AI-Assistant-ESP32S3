@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timezone
 
 from sqlalchemy import func, select
@@ -10,6 +11,11 @@ from sqlalchemy import func, select
 from app.models import AuditLog, Note, Todo
 
 MAX_SNAPSHOT_BYTES = 1_500
+logger = logging.getLogger(__name__)
+
+# The current device storage path is plaintext. Do not send snapshots until an
+# authenticated encrypted protocol and protected device key provisioning exist.
+MEMORY_SYNC_ENCRYPTION_READY = False
 
 
 def _utc_iso(value: datetime) -> str:
@@ -67,6 +73,10 @@ def build_memory_snapshot(db_factory, device_id: str) -> dict[str, object]:
 
 
 async def push_memory_snapshot(application, device_id: str, websocket) -> None:
+    if not MEMORY_SYNC_ENCRYPTION_READY:
+        logger.warning("Skipping memory sync for %s: encrypted device sync is not provisioned", device_id)
+        return
+
     import asyncio
     from uuid import uuid4
 

@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import time
+from collections import deque
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -141,6 +142,7 @@ async def device_audio(websocket: WebSocket, device_id: str) -> None:
     interval_jitter_ms = 0.0
     dropped_frames = 0
     command_audio = bytearray()
+    command_preroll: deque[bytes] = deque(maxlen=8)
     command_active = False
     wake_greeting_active = False
     awaiting_command = False
@@ -239,6 +241,8 @@ async def device_audio(websocket: WebSocket, device_id: str) -> None:
             awaiting_command = True
             command_started_at = time.monotonic()
             if vad.active and not command_active:
+                command_audio.clear()
+                command_audio.extend(b"".join(command_preroll))
                 command_active = True
                 awaiting_command = False
             try:
@@ -488,6 +492,7 @@ async def device_audio(websocket: WebSocket, device_id: str) -> None:
                     })
                     continue
 
+                command_preroll.append(frame.pcm)
                 transition = vad.update(frame.rms(), duration_ms)
                 wake_detected = False
                 wake_score = None
@@ -627,6 +632,7 @@ async def device_audio(websocket: WebSocket, device_id: str) -> None:
                     })
                     if transition == "speech_started" and awaiting_command:
                         command_audio.clear()
+                        command_audio.extend(b"".join(command_preroll))
                         command_started_at = now_monotonic
                         command_active = True
                         awaiting_command = False

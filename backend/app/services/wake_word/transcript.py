@@ -5,7 +5,12 @@ import difflib
 import os
 import re
 
-from app.services.stt.local_whisper import LocalSpeechUnavailable, _load_model, pcm16le_to_wav
+from app.services.stt.local_whisper import (
+    LocalSpeechUnavailable,
+    _load_model,
+    normalize_pcm_waveform,
+    pcm16le_to_wav,
+)
 
 GREETINGS = {"hey", "hay", "hi", "hei", "eh", "a", "hey,", "okay", "ok", "hello", "yo"}
 
@@ -43,22 +48,22 @@ def transcribe_wake_segment_sync(pcm: bytes, wake_phrase: str) -> str:
     peak = float(np.max(np.abs(waveform))) if waveform.size else 0.0
     if peak < 1e-4:
         return ""
-    waveform = np.clip(waveform * min(0.7 / peak, 8.0), -1.0, 1.0)
+    waveform = normalize_pcm_waveform(waveform)
     model = _load_model(os.getenv("WAKE_WHISPER_MODEL", "base.en"), os.getenv("LOCAL_WHISPER_DEVICE", "cpu"),
                         os.getenv("LOCAL_WHISPER_COMPUTE_TYPE", "int8"))
     segments, _ = model.transcribe(
         waveform,
         language="en",
-        beam_size=1,
+        beam_size=3,
         vad_filter=False,
         condition_on_previous_text=False,
-        no_speech_threshold=0.6,
+        no_speech_threshold=0.8,
+        log_prob_threshold=-1.5,
     )
-    # Biasing with the phrase or keeping low-confidence segments makes Whisper hallucinate it from noise.
     return " ".join(
         segment.text.strip()
         for segment in segments
-        if segment.no_speech_prob < 0.5 and segment.avg_logprob > -1.0
+        if segment.no_speech_prob < 0.8 and segment.avg_logprob > -1.5
     ).strip()
 
 

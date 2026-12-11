@@ -11,6 +11,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
@@ -235,7 +236,9 @@ namespace DeviceSchedule
             return ESP_ERR_NO_MEM;
         load();
         ESP_LOGI(TAG, "Loaded %u stored schedule items", static_cast<unsigned>(store.count));
-        if (xTaskCreate(schedule_task, "device_schedule", 3072, nullptr, tskIDLE_PRIORITY + 3, nullptr) != pdPASS)
+        if (xTaskCreateWithCaps(schedule_task, "device_schedule", 3072, nullptr,
+                                tskIDLE_PRIORITY + 3, nullptr,
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
         {
             return ESP_ERR_NO_MEM;
         }

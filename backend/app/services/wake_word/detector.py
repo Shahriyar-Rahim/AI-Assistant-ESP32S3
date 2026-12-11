@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path
 import re
+import struct
 from typing import Callable
 
 
@@ -28,6 +30,24 @@ class WakeWordDetector:
         self._wake_label = re.sub(r"[^a-z0-9]", "", wake_phrase.casefold())
         self._inference = inference or self._load_model(model_path)
         self._buffer = bytearray()
+
+    @staticmethod
+    def _normalize_quiet_window(pcm: bytes) -> bytes:
+        samples = [sample[0] for sample in struct.iter_unpack("<h", pcm)]
+        if not samples:
+            return pcm
+        rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples))
+        if rms < 250.0:
+            return pcm
+        gain = min(3.0, 3200.0 / rms)
+        if gain <= 1.0:
+            return pcm
+
+        normalized = bytearray(len(pcm))
+        for index, sample in enumerate(samples):
+            amplified = max(-32768, min(32767, round(sample * gain)))
+            struct.pack_into("<h", normalized, index * 2, amplified)
+        return bytes(normalized)
 
     @staticmethod
     def _load_model(model_path: str) -> Callable[[object], dict[str, float]]:
@@ -68,7 +88,7 @@ class WakeWordDetector:
         while len(self._buffer) >= window_bytes:
             window = bytes(self._buffer[:window_bytes])
             del self._buffer[:window_bytes]
-            scores = self._inference(window)
+            scores = self._inference(self._normalize_quiet_window(window))
             if not scores:
                 continue
             matching_scores = [

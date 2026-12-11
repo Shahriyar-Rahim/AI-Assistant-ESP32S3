@@ -16,6 +16,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "hardware_config.h"
@@ -1309,7 +1310,8 @@ namespace
             draw_idle_face();
         ESP_RETURN_ON_ERROR(flush_frame(), TAG, "Cannot draw initial display state");
         const char *task_name = active_panel == Panel::Oled ? "oled_animation" : "tft_animation";
-        if (xTaskCreate(display_task, task_name, 8192, nullptr, 3, nullptr) != pdPASS)
+        if (xTaskCreateWithCaps(display_task, task_name, 8192, nullptr, 3, nullptr,
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
         {
             return ESP_ERR_NO_MEM;
         }

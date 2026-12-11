@@ -44,7 +44,10 @@ class AIProvider:
                 return response
             except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
                 last_error = exc
-                retryable = not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code == 429 or exc.response.status_code >= 500
+                retryable = (
+                    not isinstance(exc, httpx.HTTPStatusError)
+                    or exc.response.status_code >= 500
+                )
                 if not retryable or attempt == 2:
                     break
                 await asyncio.sleep(0.25 * (2**attempt))

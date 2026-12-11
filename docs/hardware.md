@@ -59,22 +59,22 @@ GPIO 13 LEDC brightness control is implemented for the TFT backlight pin. The re
 
 There is no physical button. GPIO 5 is assigned to the amplifier shutdown/enable signal.
 
-## microSD adapter — shared SPI2
+## microSD adapter — separate SPI3
 
-The six-pin SPI microSD adapter shares the TFT's MOSI and SCK lines. Keep each device's chip-select separate:
+The six-pin SPI microSD adapter uses a separate SPI3 bus at 1 MHz so it does not share the TFT's SPI2 pins:
 
 | microSD adapter | Connection |
 |---|---|
 | VCC | 3.3 V |
 | GND | Common ground |
-| SCK / CLK | GPIO 12 (shared with TFT SCK) |
-| MOSI / DI | GPIO 11 (shared with TFT MOSI) |
-| MISO / DO | GPIO 6 |
-| CS / SS | GPIO 7 |
+| SCK / CLK | GPIO 38 |
+| MOSI / DI | GPIO 39 |
+| MISO / DO | GPIO 40 |
+| CS / SS | GPIO 21 |
 
-Use 3.3 V logic; ESP32-S3 GPIO pins are not 5 V tolerant. Only power an adapter from 5 V if its exact documentation confirms an onboard regulator and 3.3 V logic-level shifting. Format the card as FAT32. The adapter shown has no card-detect switch, so firmware polls card status and cannot guarantee detection of a card swap while files are open.
+Use 3.3 V logic; ESP32-S3 GPIO pins are not 5 V tolerant. Only power an adapter from 5 V if its exact documentation confirms an onboard regulator and 3.3 V logic-level shifting. GPIO 39 and 40 also have JTAG functions; using them for SPI prevents using those pins for external JTAG. Confirm that GPIO 21 and 38–40 are exposed on the exact board. Format the card as FAT32. The adapter shown has no card-detect switch, so firmware polls card status and cannot guarantee detection of a card swap while files are open.
 
-Ordinary local records and the compact backend memory snapshot are stored in the ESP32's onboard flash filesystem (`littlefs` partition label, SPIFFS format); they do not require removable storage. A microSD card or USB flash drive can provide ESP-SR speech models and read-only audio/knowledge assets. If removable media or models are unavailable, built-in memory remains available, and Wi-Fi/backend voice operation can continue when configured. The backend snapshot currently contains a bounded set of recent notes, todos, and device action counts; it does not merge locally created offline records back into the backend.
+Ordinary local records and the compact backend memory snapshot use the ESP32's onboard flash filesystem (`littlefs` partition label, SPIFFS format); they do not require removable storage. A microSD card or USB flash drive can provide ESP-SR speech models and read-only audio/knowledge assets. If removable media or models are unavailable, built-in memory remains available, and Wi-Fi/backend voice operation can continue when configured. Backend-to-device memory sync is currently paused: the existing snapshot format is plaintext, and firmware flash/NVS encryption has not been provisioned. Do not enable sensitive-memory sync until encrypted transfer, protected device key provisioning, and encrypted flash storage are implemented and validated. Existing snapshots are not automatically erased. Device-to-backend synchronization of locally created records is not implemented.
 
 After PlatformIO has downloaded ESP-SR (for example, after a firmware build), prepare the model folders on a mounted FAT32 microSD card or USB flash drive from the repository root. This copies model files only; it does not format or erase the destination:
 
@@ -84,7 +84,9 @@ bash scripts/prepare_sd_card.sh /path/to/mounted-storage
 
 At the board, microSD is mounted at `/sd` and USB mass storage at `/usb`. Keep the same `/models`, `/audio`, `/kb`, and `kb_index.csv` layout on either medium. If both contain speech models, firmware prefers microSD, then USB. Audio prompts and knowledge assets are searched in onboard flash, microSD, then USB. Saved tasks, notes, schedules, and backend snapshots remain on onboard flash; serial uploads still target microSD only.
 
-USB flash support uses the ESP32-S3 USB host and can coexist with the USB camera driver. Connect the drive through a host-capable USB-OTG port with suitable 5 V VBUS power; a USB-to-UART connector alone is not sufficient. A hub, high-current drive, unsupported partition table, or non-FAT32 filesystem may prevent mounting. Firmware does not format the drive and does not write assistant data to it. On connection, serial logs should report `USB flash detected` and `USB flash mounted for assistant assets at /usb`; on an unsupported filesystem, the mount error is logged and the drive is left unchanged.
+The device serves a local read-only storage dashboard at `http://<device-ip>/storage` on port 80; the assigned IP and dashboard URL are logged and shown on the page. If Wi-Fi is unavailable, join the `Buddy-Setup-<MAC suffix>` access point and use `http://192.168.4.1/storage`. The page reports USB, microSD, local-flash, model-file, offline-recognizer, Wi-Fi, and backend status. It can browse and download microSD/USB files and download the onboard `usage.csv` event log; it does not write or delete files through the dashboard. The browser is accessible to clients on the same local subnet, so use it only on a trusted network. Offline voice commands require the recognizer to finish loading; model files being detected alone does not mean offline voice is ready. Firmware starts local recognition before Wi-Fi initialization to preserve internal DMA memory. The setup AP fallback is skipped if internal heap headroom is below the safe threshold, preventing a Wi-Fi allocation panic; the serial log reports this condition. Voice commands include “check storage” and “list USB files”; “search for …” searches local knowledge assets on flash, SD, or USB.
+
+USB flash support uses the ESP-IDF USB host and mass-storage drivers and can coexist with the USB camera driver; TinyUSB is not required. On the dual-Type-C ESP32-S3 N16R8 board with a `USB-OTG` jumper on the underside, bridge only the two pads marked `USB-OTG` to enable the board's OTG power path. Do this with the board unplugged, then power the board through `COM` and connect the peripheral to `USB`. Do not bridge the nearby `COM`/`USB` test pads or connect both Type-C ports to independent power sources after bridging, as that can back-feed VBUS. Firmware installs the ESP-IDF USB host before Wi-Fi with `root_port_unpowered=false` and does not turn the host port off during networking. This keeps the USB host port enabled, but does not generate or boost 5 V or compensate for supply-voltage sag. Never connect VBUS to an ESP32 GPIO. If the board revision lacks this jumper, the port loses VBUS under load, or the drive draws more current than the board supply can provide, use a separately powered OTG adapter/hub. A high-current drive, unsupported partition table, or non-FAT32 filesystem may prevent mounting. Firmware does not format the drive and does not write assistant data to it. On connection, serial logs should report `USB flash detected` and `USB flash mounted for assistant assets at /usb`; on an unsupported filesystem, the mount error is logged and the drive is left unchanged.
 
 You can also transfer files over the board's USB-to-UART serial connection without removing the microSD card from its adapter. Flash firmware containing the uploader, insert a FAT32 card, close any serial monitor using the port, install `pyserial`, then run:
 
@@ -95,7 +97,15 @@ bash scripts/prepare_sd_card.sh --serial /dev/ttyACM0
 
 Replace `/dev/ttyACM0` with the board's actual serial port (for example, `COM5` on Windows). The uploader uses UART0 at 115200 baud. The host script waits for the firmware's ready message, sends files in acknowledged chunks, and the ESP32 checks each file's SHA-256 before replacing it on the card. Only files under `/models/`, `/audio/`, `/kb/`, and the root `kb_index.csv` can be uploaded. It does not format the card. Keep the ESP32 powered and connected until the script reports completion; if the card is absent or not FAT32, the upload will fail. To populate a USB flash drive, prepare it on the host computer using the mounted-storage command above; the firmware does not upload files to USB.
 
-The script copies Espressif's English `wn10_en_heybuddy` WakeNet10 and `mn7_en` MultiNet7 data, including MultiNet's FST files, into `/models/`. It renames the ESP32-S3 WakeNet `p1` data to the runtime filenames and gives the FST directory the metadata marker expected by ESP-SR's model scanner. It does not format the destination or remove existing files. The firmware expects `/models/wn10_en_heybuddy/_MODEL_INFO_` and `/models/mn7_en/_MODEL_INFO_`; offline recognition starts only when both models and the FST command file are present. To use knowledge search, add `kb_index.csv` with rows in `keyword1;keyword2,kb/relative-file.txt,Title` format and put the matching text files under `/kb/` on the same storage device.
+To copy the ESP32's mounted microSD `/models` directory back to the PC for diagnosis, flash firmware with serial read-back support, close other serial monitors, and run:
+
+```sh
+python scripts/download_sd_card.py --port /dev/ttyACM0 --destination ./sd-card-copy
+```
+
+The read-back command is read-only and restricted to `/sd/models`; it lists the mounted directory and transfers files in CRC-checked chunks. A successful transfer confirms the card is mounted and exposes the model names and sizes. It does not change or erase files on the card.
+
+The script copies Espressif's English `wn10_en_heybuddy` WakeNet10 and `mn7_en` MultiNet7 data, including MultiNet's FST files, into `/models/`. It renames the ESP32-S3 WakeNet `p1` data to the runtime filenames and gives the FST directory the metadata marker expected by ESP-SR's model scanner. It does not format the destination or remove existing files. The firmware requires non-empty `/models/wn10_en_heybuddy/wn10_data`, `/models/mn7_en/mn7_data`, both models' `_MODEL_INFO_` markers, and the FST command file before attempting offline recognition. To use knowledge search, add `kb_index.csv` with rows in `keyword1;keyword2,kb/relative-file.txt,Title` format and put the matching text files under `/kb/` on the same storage device.
 
 English text-to-speech is not embedded. Voice commands can use optional prerecorded WAV prompts from `/audio/` (`wake.wav`, `reply.wav`, and `sd_inserted.wav`); files must be RIFF/WAVE, 16 kHz, mono, signed 16-bit PCM. The display shows local text responses and generated tones provide feedback; without a compatible recorded prompt, dynamic text answers are not spoken. When local speech models are unavailable or the card is removed, the existing backend audio path remains available. With local recognition active, microphone audio stays on-device unless the user says “ask online.” In that mode the ESP keeps forwarding audio through backend replies, renews the window when the backend returns to listening, and closes it when the backend returns to idle. The user can also say “stop listening” to close the online window locally. Both local and backend listening sessions return to idle after 25 seconds without speech.
 

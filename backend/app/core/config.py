@@ -88,7 +88,7 @@ class Settings:
         # .env wins over stale shell/IDE-exported values; tests set the environment explicitly.
         load_dotenv(override="PYTEST_CURRENT_TEST" not in os.environ)
         max_frame = int(os.getenv("MAX_AUDIO_FRAME_BYTES", "4096"))
-        threshold = int(os.getenv("VAD_RMS_THRESHOLD", "450"))
+        threshold = int(os.getenv("VAD_RMS_THRESHOLD", "300"))
         end_silence = int(os.getenv("VAD_END_SILENCE_MS", "900"))
         access_token_minutes = int(os.getenv("ACCESS_TOKEN_MINUTES", "60"))
         biometric_threshold = float(os.getenv("BIOMETRIC_THRESHOLD", "0.75"))

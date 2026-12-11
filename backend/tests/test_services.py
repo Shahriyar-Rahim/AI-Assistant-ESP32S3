@@ -11,7 +11,12 @@ import httpx
 import pytest
 
 from app.services.assistant import orchestrator
-from app.services.ai.providers import GeminiProvider, OllamaProvider, OpenAIProvider
+from app.services.ai.providers import (
+    GeminiProvider,
+    OllamaProvider,
+    OpenAIProvider,
+    ProviderRequestError,
+)
 from app.services.stt.whisper_api import validate_wav
 from app.services.tts import local as local_tts
 from app.services.tts import openai_api
@@ -99,9 +104,54 @@ def test_tts_stream_paces_pcm_chunks_to_firmware_playback_rate(monkeypatch) -> N
     asyncio.run(orchestrator._speak(application, FakeWebSocket(), "device", "Hello"))
 
     assert len(chunks) == 3
-    # Three 20 ms chunks fit inside the 0.5 s send-ahead lead, so no sleeping is required.
-    assert delays == [0.0, 0.0, 0.0]
+    # The stream sends ahead, then waits for the ESP32's playback buffer to drain.
+    assert delays[:3] == [0.0, 0.0, 0.0]
+    assert len(delays) == 4
+    assert 0.45 < delays[3] < 0.6
     assert messages == ["assistant.response", "tts.start", "tts.chunk", "tts.chunk", "tts.chunk", "tts.end"]
+
+
+def test_tts_playbacks_for_one_device_are_serialized(monkeypatch) -> None:
+    first_tts_ended = asyncio.Event()
+    responses: list[str] = []
+
+    class FakeWebSocket:
+        async def send_bytes(self, data: bytes) -> None:
+            return None
+
+    async def local_speech(text: str, _language: str) -> bytes:
+        return bytes([0x11 if text.startswith("first") else 0x22]) * 640
+
+    async def send_json(_websocket, _device_id: str, message_type: str, payload: dict) -> None:
+        if message_type == "assistant.response":
+            responses.append(payload["text"])
+        elif message_type == "tts.end" and not first_tts_ended.is_set():
+            first_tts_ended.set()
+
+    monkeypatch.setattr(orchestrator, "synthesize_local_pcm", local_speech)
+    monkeypatch.setattr(orchestrator, "_send_json", send_json)
+    monkeypatch.setattr(orchestrator, "_audit", lambda *args, **kwargs: None)
+    application = SimpleNamespace(
+        state=SimpleNamespace(
+            audio_echo_until={},
+            settings=SimpleNamespace(tts_provider="local", stt_language="en"),
+        ),
+    )
+
+    async def speak_concurrently() -> None:
+        first = asyncio.create_task(
+            orchestrator._speak(application, FakeWebSocket(), "device", "first"),
+        )
+        await asyncio.wait_for(first_tts_ended.wait(), timeout=1)
+        second = asyncio.create_task(
+            orchestrator._speak(application, FakeWebSocket(), "device", "second"),
+        )
+        await asyncio.sleep(0)
+        assert responses == ["first."]
+        await asyncio.gather(first, second)
+        assert responses == ["first.", "second."]
+
+    asyncio.run(speak_concurrently())
 
 
 def test_tts_stream_never_runs_further_ahead_than_the_lead(monkeypatch) -> None:
@@ -139,6 +189,24 @@ def test_tts_stream_never_runs_further_ahead_than_the_lead(monkeypatch) -> None:
     # Keep 0.75 seconds queued ahead of playback to tolerate Wi-Fi jitter.
     assert delays[:37] == [0.0] * 37
     assert max(delays) > 0
+
+
+def test_piper_model_selection_keeps_gender_voices_separate(monkeypatch, tmp_path) -> None:
+    female = tmp_path / "female.onnx"
+    male = tmp_path / "male.onnx"
+    female.touch()
+    male.touch()
+    monkeypatch.setenv("PIPER_VOICE_MODEL", str(male))
+    monkeypatch.delenv("PIPER_VOICE_MODEL_FEMALE", raising=False)
+    monkeypatch.delenv("PIPER_VOICE_MODEL_MALE", raising=False)
+
+    assert local_tts.piper_model_path("male") == male
+    assert local_tts.piper_model_path("female") != male
+
+    monkeypatch.setenv("PIPER_VOICE_MODEL_FEMALE", str(female))
+    monkeypatch.setenv("PIPER_VOICE_MODEL_MALE", str(male))
+    assert local_tts.piper_model_path("female") == female
+    assert local_tts.piper_model_path("male") == male
 
 
 def test_tts_provider_failure_uses_local_speech_fallback(monkeypatch) -> None:
@@ -374,6 +442,29 @@ def test_provider_adapters_parse_provider_usage(monkeypatch) -> None:
     monkeypatch.setattr(OllamaProvider, "_request", ollama_request)
     ollama_result = asyncio.run(OllamaProvider().complete([{"role": "user", "content": "hi"}], "test-model"))
     assert ollama_result.text == "local" and ollama_result.usage["completion_tokens"] == 7
+
+
+def test_provider_does_not_retry_rate_limit_response(monkeypatch) -> None:
+    requests = 0
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def request(self, method, url, **kwargs):
+            nonlocal requests
+            requests += 1
+            return httpx.Response(429, request=httpx.Request(method, url))
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **_kwargs: Client())
+
+    with pytest.raises(ProviderRequestError, match="HTTP 429"):
+        asyncio.run(GeminiProvider()._request("POST", "https://example.test/generate"))
+
+    assert requests == 1
 
 
 def test_gemini_tts_requires_key_and_supported_voice(monkeypatch) -> None:

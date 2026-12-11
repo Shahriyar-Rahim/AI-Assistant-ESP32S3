@@ -15,7 +15,7 @@ from sqlalchemy import func, select
 
 from app.models import LearnedResponse
 from app.services.assistant.personalization import PersonalizationUnavailable, _cipher
-from app.services.local_brain import _SECRET, _VOLATILE, tokenize
+from app.services.local_brain import _SECRET, _VOLATILE, similarity, tokenize
 
 logger = logging.getLogger(__name__)
 _TEACH = re.compile(
@@ -63,6 +63,28 @@ def _facts(db_factory, settings, user_id: str) -> list[tuple[str, str]]:
             return [(row.id, cipher.decrypt(row.response["ciphertext"].encode()).decode()) for row in rows]
         except (InvalidToken, KeyError, UnicodeDecodeError, AttributeError) as exc:
             raise PersonalizationUnavailable("Private memory could not be decrypted with the configured key") from exc
+
+
+def _local_recall(facts: list[tuple[str, str]], transcript: str) -> str:
+    query_terms = _terms(transcript)
+    if not query_terms:
+        return "I couldn't find that in your private facts."
+
+    candidates: list[tuple[float, float, str]] = []
+    for _, fact in facts:
+        fact_terms = _terms(fact)
+        coverage = len(query_terms & fact_terms) / len(query_terms)
+        if coverage < 0.5:
+            continue
+        score = similarity(transcript, fact, list(query_terms), list(fact_terms))
+        candidates.append((coverage, score, fact))
+
+    if not candidates:
+        return "I couldn't find that in your private facts."
+    candidates.sort(key=lambda candidate: (candidate[0], candidate[1]), reverse=True)
+    if len(candidates) > 1 and candidates[0][:2] == candidates[1][:2]:
+        return "I found more than one matching fact. Please be more specific."
+    return f"You told me: {candidates[0][2]}"
 
 
 def route(
@@ -150,10 +172,20 @@ async def semantic_recall(
     model = getattr(settings, "private_memory_model", "")
     if not _is_question(transcript):
         return None
+    try:
+        facts = await asyncio.to_thread(_facts, db_factory, settings, user_id)
+    except PersonalizationUnavailable as exc:
+        return f"Private memory is unavailable: {exc}."
+    if not facts:
+        return "I couldn't find that in your private facts."
+    all_facts = facts
+
+    def local_fallback(reason: str) -> str:
+        logger.info("Using backend local-brain private-memory search for %s: %s", user_id, reason)
+        return _local_recall(all_facts, transcript)
+
     if not model:
-        if getattr(settings, "mem0_enabled", False):
-            return "Mem0 is enabled but no private memory model is configured."
-        return None
+        return _local_recall(facts, transcript)
     try:
         parsed = urlsplit(settings.private_memory_ollama_url)
         valid_url = (parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "::1"}
@@ -163,24 +195,20 @@ async def semantic_recall(
     except ValueError:
         valid_url = False
     if not valid_url:
-        return "Private memory search requires a loopback-only Ollama URL."
-    try:
-        facts = await asyncio.to_thread(_facts, db_factory, settings, user_id)
-    except PersonalizationUnavailable as exc:
-        return f"Private memory is unavailable: {exc}."
-    if not facts:
-        return "I couldn't find that in your private facts."
+        logger.warning("Ollama private-memory URL is invalid or non-local; using backend local brain")
+        return _local_recall(facts, transcript)
+
     use_mem0 = getattr(settings, "mem0_enabled", False)
     limit = 200 if use_mem0 else 100
     if len(facts) > limit:
-        return f"Local semantic search supports at most {limit} private facts. Please remove some facts to use it."
+        return _local_recall(facts, transcript)
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(30, connect=3), trust_env=False,
                                      follow_redirects=False) as client:
             embedding = getattr(settings, "mem0_embedding_model", "")
             dimensions = getattr(settings, "mem0_embedding_dimensions", 0)
             if use_mem0 and (not embedding or not 1 <= dimensions <= 8192):
-                return "Mem0 requires an embedding model and valid embedding dimensions."
+                return local_fallback("Mem0 configuration is incomplete")
             for name in (model, embedding) if use_mem0 else (model,):
                 details_response = await client.post(
                     f"{settings.private_memory_ollama_url.rstrip('/')}/api/show", json={"model": name},
@@ -190,7 +218,8 @@ async def semantic_recall(
                 if (not isinstance(details, dict) or details.get("remote_host") or details.get("remote_model")
                         or not isinstance(details.get("details"), dict)
                         or details["details"].get("format") != "gguf"):
-                    return "Private memory search requires a locally installed GGUF model, not a remote model."
+                    logger.warning("Ollama private-memory model is unavailable locally; using backend local brain")
+                    return local_fallback("Ollama model is unavailable locally")
             if use_mem0:
                 from app.services.assistant import mem0_index
                 try:
@@ -200,7 +229,7 @@ async def semantic_recall(
                     )
                 except Exception:
                     logger.exception("Mem0 local indexing or search failed")
-                    return "Local Mem0 memory search is unavailable. Check the local model and embedding configuration."
+                    return local_fallback("Mem0 indexing failed")
                 if not facts:
                     return "I couldn't find that in your private facts."
             candidates = [{"id": index, "fact": fact} for index, (_, fact) in enumerate(facts)]
@@ -221,14 +250,15 @@ async def semantic_recall(
             content = response.json()["message"]["content"]
             selection = json.loads(content)
     except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-        return f"Local private memory search is unavailable ({type(exc).__name__})."
+        logger.warning("Ollama private-memory search failed (%s); using backend local brain", type(exc).__name__)
+        return _local_recall(facts, transcript)
     if not isinstance(selection, dict) or set(selection) != {"id"}:
-        return "Local private memory search returned an invalid response."
+        return _local_recall(facts, transcript)
     index = selection["id"]
     if index is None:
         return "I couldn't find that in your private facts."
     if type(index) is not int or index < 0 or index >= len(facts):
-        return "Local private memory search returned an invalid selection."
+        return _local_recall(facts, transcript)
     try:
         current = await asyncio.to_thread(_facts, db_factory, settings, user_id)
     except PersonalizationUnavailable as exc:

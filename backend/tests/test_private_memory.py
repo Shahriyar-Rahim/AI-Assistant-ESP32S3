@@ -77,10 +77,21 @@ def test_conversational_memory_queries_stay_separate_from_tasks():
         assert not private_memory._is_question(text)
 
 
-def test_enabled_mem0_reports_missing_model():
-    settings = SimpleNamespace(mem0_enabled=True, private_memory_model="")
-    assert "no private memory model" in asyncio.run(
-        private_memory.semantic_recall(None, settings, "u", "What is my pet called?", verified=True))
+def test_private_memory_uses_python_brain_when_ollama_is_not_configured(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'local.db'}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(engine)
+    settings = SimpleNamespace(
+        voice_encryption_key=Fernet.generate_key().decode(),
+        mem0_enabled=True,
+        private_memory_model="",
+    )
+    private_memory.route(factory, settings, "u", "remember that my cat is named Pip")
+
+    result = asyncio.run(
+        private_memory.semantic_recall(factory, settings, "u", "What is my cat called?"))
+
+    assert "Pip" in result
 
 
 def test_semantic_recall_is_local_scoped_and_validates_selection(tmp_path, monkeypatch):
@@ -108,7 +119,7 @@ def test_semantic_recall_is_local_scoped_and_validates_selection(tmp_path, monke
     monkeypatch.setattr(private_memory.httpx, "AsyncClient",
                         lambda **kwargs: client(transport=httpx.MockTransport(handle), **kwargs))
 
-    def recall(text="What is my pet called?", verified=True):
+    def recall(text="What is my cat called?", verified=True):
         return asyncio.run(private_memory.semantic_recall(factory, settings, "one", text, verified=verified))
 
     assert "Pip" in recall()
@@ -117,15 +128,15 @@ def test_semantic_recall_is_local_scoped_and_validates_selection(tmp_path, monke
     assert recall("Forget my pet") is None
     assert len(payloads) == 2
     for selection in ({"id": True}, {"id": 9}, {"id": "0"}, {"id": 0, "extra": 1}):
-        assert "invalid" in recall()
+        assert "Pip" in recall()
     selection = {"id": None}
     assert "couldn't find" in recall()
     settings.private_memory_ollama_url = "http://example.com:11434"
-    assert "loopback-only" in recall()
+    assert "Pip" in recall()
     assert len(payloads) == 7
 
 
-def test_semantic_recall_reports_model_failure_and_deleted_fact(tmp_path, monkeypatch):
+def test_semantic_recall_handles_deleted_fact_and_ollama_connection_error(tmp_path, monkeypatch):
     engine = create_engine(f"sqlite:///{tmp_path / 'deleted.db'}")
     Base.metadata.create_all(engine)
     factory = sessionmaker(engine)
@@ -145,13 +156,17 @@ def test_semantic_recall_reports_model_failure_and_deleted_fact(tmp_path, monkey
 
     monkeypatch.setattr(private_memory.httpx, "AsyncClient",
                         lambda **kwargs: client(transport=httpx.MockTransport(deleted), **kwargs))
-    recall = lambda: asyncio.run(private_memory.semantic_recall(
-        factory, settings, "one", "What is my pet called?", verified=True))
+    recall = lambda text="What is my pet called?": asyncio.run(private_memory.semantic_recall(
+        factory, settings, "one", text, verified=True))
     assert "no longer available" in recall()
     private_memory.route(factory, settings, "one", "remember that my cat is named Pip", verified=True)
+
+    def disconnected(request):
+        raise httpx.ConnectError("connection refused", request=request)
+
     monkeypatch.setattr(private_memory.httpx, "AsyncClient", lambda **kwargs: client(
-        transport=httpx.MockTransport(lambda request: httpx.Response(503)), **kwargs))
-    assert "unavailable" in recall()
+        transport=httpx.MockTransport(disconnected), **kwargs))
+    assert "Pip" in recall("What is my cat called?")
 
 
 def test_semantic_recall_rejects_remote_model_before_sending_facts(tmp_path, monkeypatch):
@@ -172,6 +187,6 @@ def test_semantic_recall_rejects_remote_model_before_sending_facts(tmp_path, mon
     monkeypatch.setattr(private_memory.httpx, "AsyncClient",
                         lambda **kwargs: client(transport=httpx.MockTransport(handle), **kwargs))
     result = asyncio.run(private_memory.semantic_recall(
-        factory, settings, "one", "What is my pet called?", verified=True))
-    assert "not a remote model" in result
+        factory, settings, "one", "What is my cat called?", verified=True))
+    assert "Pip" in result
     assert paths == ["/api/show"]

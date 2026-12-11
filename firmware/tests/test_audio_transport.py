@@ -184,6 +184,7 @@ def test_amplifier_stays_muted_except_during_audio_playback() -> None:
     assert "gpio_set_level(HardwareConfig::Amplifier::SHUTDOWN, enabled ? 1 : 0)" in audio
     assert "AMPLIFIER_IDLE_TIMEOUT = pdMS_TO_TICKS(600)" in audio
     assert "if (amplifier_enabled && !startup_sound_active.load())" in playback
+    assert "tx_config.auto_clear_after_cb = true;" in initialize
     assert "set_amplifier_enabled(true)" in playback
     assert "set_amplifier_enabled(false)" in playback
     assert "startup_sound_active.store(false);" in audio

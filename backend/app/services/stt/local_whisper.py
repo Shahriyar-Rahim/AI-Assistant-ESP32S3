@@ -3,12 +3,26 @@ from __future__ import annotations
 import asyncio
 import os
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
 from app.services.biometric.anti_spoof import trim_silence
+
+if TYPE_CHECKING:
+    import numpy as np
 
 
 class LocalSpeechUnavailable(RuntimeError):
     pass
+
+
+def normalize_pcm_waveform(waveform: np.ndarray) -> np.ndarray:
+    import numpy as np
+
+    peak = float(np.max(np.abs(waveform))) if waveform.size else 0.0
+    if peak < 1e-4:
+        return waveform
+    gain = min(0.7 / peak, 8.0)
+    return np.clip(waveform * gain, -1.0, 1.0)
 
 
 @lru_cache(maxsize=2)
@@ -60,20 +74,23 @@ def transcribe_pcm_sync(
         raise LocalSpeechUnavailable("install NumPy to preprocess local Whisper audio") from exc
 
     trimmed_pcm = trim_silence(pcm, min_active_ms=400)
-    waveform = np.frombuffer(trimmed_pcm, dtype="<i2").astype(np.float32) / 32768.0
+    waveform = normalize_pcm_waveform(
+        np.frombuffer(trimmed_pcm, dtype="<i2").astype(np.float32) / 32768.0,
+    )
     try:
         segments, info = _load_model(model_name, device, compute_type).transcribe(
             waveform,
             language=language,
-            beam_size=1,
-            best_of=1,
+            beam_size=3,
             vad_filter=False,
             condition_on_previous_text=False,
+            no_speech_threshold=0.8,
+            log_prob_threshold=-1.5,
         )
         transcript = " ".join(
             segment.text.strip()
             for segment in segments
-            if segment.no_speech_prob < 0.6 and segment.avg_logprob > -1.2
+            if segment.no_speech_prob < 0.8 and segment.avg_logprob > -1.5
         ).strip()
     except LocalSpeechUnavailable:
         raise

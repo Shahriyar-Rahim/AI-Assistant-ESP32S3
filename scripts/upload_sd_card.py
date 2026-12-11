@@ -44,12 +44,11 @@ def wait_for_reply(port, expected: str, timeout: float) -> None:
         line = port.readline().decode("ascii", errors="replace").strip()
         if line:
             recent_lines.append(line)
-        if line == expected or (
-            expected == "UPLOAD_READY" and line.endswith("device_upload: UPLOAD_READY")
-        ):
+        tokens = line.split()
+        if tokens and tokens[-1] == expected:
             return
-        if line.startswith("ERR "):
-            raise RuntimeError(f"ESP32 rejected upload: {line[4:]}")
+        if len(tokens) >= 2 and tokens[-2] == "ERR":
+            raise RuntimeError(f"ESP32 rejected upload: {tokens[-1]}")
     detail = f"; recent device output: {' | '.join(recent_lines)}" if recent_lines else ""
     raise TimeoutError(f"Timed out waiting for ESP32 {expected} response{detail}")
 
